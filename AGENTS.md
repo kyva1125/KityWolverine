@@ -1,5 +1,9 @@
 # AGENTS.md: Marvel's Wolverine (PPSA03671) handoff
 
+## Starting work on KityWolverine
+
+At the start of every development or performance-testing session, run `./tools/Start-Work.ps1` from this checkout before editing or benchmarking. It fetches the current default branches of Frank and original Kyty and reports changes. Frank is the integration base. Review relevant original Kyty commits for fixes missing from Frank. Integrate selected changes separately on a test branch and benchmark the same scene against the recorded baseline before promoting them.
+
 Guidance for AI coding agents, and people, picking up this tree. State as of 2026-09-25.
 
 **This work is not public yet.** Do not push it, open PRs from it, or name the title in public
