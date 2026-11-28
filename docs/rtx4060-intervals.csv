@@ -1,0 +1,29 @@
+scene,profile,pair,seconds,start_frame,end_frame,include,note
+Shred,1080p,1,23.363,6328,6417,1,exactrange on
+Shred,1080p,1,24.142,6417,6488,1,exactrange off
+Shred,1080p,2,23.836,6488,6551,1,exactrange on
+Shred,1080p,2,24.110,6551,6617,1,exactrange off
+Shred,1080p,3,25.082,6617,6675,1,exactrange on
+Shred,1080p,3,22.886,6675,6727,1,exactrange off
+Shred,1080p,4,24.144,6727,6784,1,exactrange on
+Shred,1080p,4,24.780,6784,6840,1,exactrange off
+Shred,720p,1,23.916,7997,8101,1,exactrange off
+Shred,720p,1,24.219,8101,8163,1,exactrange on
+Shred,720p,2,23.773,8163,8209,1,exactrange off
+Shred,720p,2,25.538,8209,8263,1,exactrange on
+Shred,720p,3,22.444,8263,8312,1,exactrange off
+Shred,720p,3,25.108,8312,8362,1,exactrange on
+Shred,720p,4,23.114,8362,8396,1,exactrange off
+Shred,720p,4,26.279,8396,8428,1,exactrange on
+Trask Outpost - Sprint,Windows default,1,24.0,7204,7247,1,
+Trask Outpost - Sprint,P-core preference,1,24.0,7253,7302,1,
+Trask Outpost - Sprint,P-core preference,2,24.0,7309,7356,1,
+Trask Outpost - Sprint,Windows default,2,24.0,7361,7437,1,
+Trask Outpost - Sprint,P-core preference,3,24.0,7445,7518,1,
+Trask Outpost - Sprint,Windows default,3,24.0,7527,7587,1,
+Trask Outpost - Sprint,Windows default,4,24.001,7598,7706,0,death and checkpoint reload
+Trask Outpost - Sprint,P-core preference,4,24.0,7717,7786,0,death and checkpoint reload
+Trask Outpost - Sprint,Windows default,5,24.001,7796,7852,1,
+Trask Outpost - Sprint,P-core preference,5,24.001,7862,7912,1,
+Trask Outpost - Sprint,P-core preference,6,24.0,7918,7971,1,
+Trask Outpost - Sprint,Windows default,6,24.0,7979,8026,1,
