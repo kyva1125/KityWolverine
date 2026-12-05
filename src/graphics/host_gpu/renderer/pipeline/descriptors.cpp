@@ -280,10 +280,6 @@ static uint64_t WriteBitmapMinBytesForBinding() {
 // the same range and kind in the same recording (the hit ceiling of a per-submission obtain memo),
 // and how long obtains take, first vs repeat. [obtain-memo] every 5 s.
 static void NoteObtain(uint64_t tick, uint64_t address, uint64_t size, uint32_t kind, uint64_t ns) {
-	static const bool enabled = std::getenv("KYTY_MEMO_STATS") != nullptr;
-	if (!enabled) {
-		return;
-	}
 	struct State {
 		uint64_t                     tick = UINT64_MAX;
 		std::unordered_set<uint64_t> seen;
@@ -368,9 +364,8 @@ NativeStorageBuffer(RenderContext& context, const PreparedBindings::BufferSource
 	                                               : "Rebind::Obtain");
 	// The obtain is timed only for KYTY_MEMO_STATS (two clock reads per binding, ~600 k a second).
 	static const bool memo_stats = std::getenv("KYTY_MEMO_STATS") != nullptr;
-	const bool        time_obtain = memo_stats || !SyncToggle::HotPath();
-	const auto        obtain_start =
-	    time_obtain ? std::chrono::steady_clock::now() : std::chrono::steady_clock::time_point {};
+	const auto obtain_start =
+	    memo_stats ? std::chrono::steady_clock::now() : std::chrono::steady_clock::time_point {};
 	auto [buffer, offset] =
 	    bounded_write
 	        ? context.GetBufferCache().ObtainBufferWritten(address, size, address + written_begin,
@@ -380,7 +375,7 @@ NativeStorageBuffer(RenderContext& context, const PreparedBindings::BufferSource
 	    : tracked ? context.GetBufferCache().ObtainBufferTracked(address, size, id)
 	              : context.GetBufferCache().ObtainBuffer(address, size, resource.written,
 	                                                      resource.formatted, id);
-	if (time_obtain) {
+	if (memo_stats) {
 		NoteObtain(context.GetCommandScheduler().CurrentTick(), address, size,
 		           bounded_write || resource.written ? (tracked ? 2u : 1u) : 0u,
 		           static_cast<uint64_t>(std::chrono::duration_cast<std::chrono::nanoseconds>(
