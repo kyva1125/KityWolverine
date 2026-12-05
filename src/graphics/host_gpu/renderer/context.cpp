@@ -16,6 +16,8 @@
 #include <algorithm>
 #include <bit>
 #include <cstring>
+#include <cstdio>
+#include <cstdlib>
 namespace Libs::Graphics {
 
 CommandBuffer::CommandBuffer(CommandScheduler& scheduler)
@@ -31,12 +33,54 @@ vk::CommandBuffer CommandBuffer::Handle() const {
 		// Recording directly: the recording thread must have run everything queued first.
 		return m_scheduler.DrainRecording();
 	}
+	m_viewport_scissor_valid = false; // A native helper may bind a static pipeline or set the viewport.
 	return m_buffer;
 }
 
 CommandRecorder CommandBuffer::Recorder() const {
 	EXIT_IF(IsInvalid());
 	return m_scheduler.Threaded() ? CommandRecorder(m_scheduler, nullptr) : CommandRecorder(m_buffer);
+}
+
+void CommandBuffer::SetGuestViewportsAndScissors(const CommandRecorder& recorder, uint32_t count,
+                                                const vk::Viewport* viewports, const vk::Rect2D* scissors) const {
+	static const auto mode = [] {
+		const char* value = std::getenv("KYTY_VIEWPORT_CACHE");
+		if (value != nullptr && std::strcmp(value, "stats") == 0) return 2;
+		return value != nullptr && std::strcmp(value, "1") == 0 ? 1 : 0;
+	}();
+	if (mode == 0) {
+		recorder.setViewportWithCount(count, viewports);
+		recorder.setScissorWithCount(count, scissors);
+		return;
+	}
+
+	// A bitwise comparison preserves all six viewport floats, including signed zero, and all
+	// scissor offsets/extents. Count changes require both Vulkan commands to be issued again.
+	const bool same_count = m_viewport_scissor_valid && count == m_guest_viewports.size();
+	const bool keep_viewports = same_count &&
+	    std::memcmp(m_guest_viewports.data(), viewports, count * sizeof(*viewports)) == 0;
+	const bool keep_scissors = same_count &&
+	    std::memcmp(m_guest_scissors.data(), scissors, count * sizeof(*scissors)) == 0;
+	if (!keep_viewports) {
+		recorder.setViewportWithCount(count, viewports);
+		m_guest_viewports.assign(viewports, viewports + count);
+	}
+	if (!keep_scissors) {
+		recorder.setScissorWithCount(count, scissors);
+		m_guest_scissors.assign(scissors, scissors + count);
+	}
+	m_viewport_scissor_valid = true;
+	if (mode == 2) {
+		thread_local uint32_t calls = 0, reused_viewports = 0, reused_scissors = 0;
+		reused_viewports += keep_viewports;
+		reused_scissors += keep_scissors;
+		if (++calls == 16384) {
+			std::fprintf(stderr, "[viewport-cache] %u draws: %u viewport and %u scissor updates reused\n",
+			             calls, reused_viewports, reused_scissors);
+			calls = reused_viewports = reused_scissors = 0;
+		}
+	}
 }
 
 void CommandBuffer::Begin() {

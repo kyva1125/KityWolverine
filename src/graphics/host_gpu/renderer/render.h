@@ -148,6 +148,8 @@ public:
 	[[nodiscard]] vk::CommandBuffer Handle() const;
 	// Records directly, or through the recording thread.
 	[[nodiscard]] CommandRecorder Recorder() const;
+	void SetGuestViewportsAndScissors(const CommandRecorder& recorder, uint32_t count,
+	                                 const vk::Viewport* viewports, const vk::Rect2D* scissors) const;
 	[[nodiscard]] GraphicContext&   GetGraphics() const noexcept { return m_graphics; }
 	[[nodiscard]] RenderContext&    GetContext() const noexcept { return m_context; }
 	[[nodiscard]] HW::Context&      GetRegisters() const noexcept { return *m_registers; }
@@ -178,6 +180,10 @@ private:
 	uint32_t            m_debug_arg2      = 0;
 	uint32_t            m_debug_arg3      = 0;
 	uint64_t            m_debug_arg4      = 0;
+	// Producer state, valid until the next native recording or command buffer.
+	mutable bool                      m_viewport_scissor_valid = false;
+	mutable std::vector<vk::Viewport> m_guest_viewports;
+	mutable std::vector<vk::Rect2D>   m_guest_scissors;
 	mutable RenderState m_render_state;
 	mutable bool        m_rendering   = false;
 	HW::Context*        m_registers   = nullptr;

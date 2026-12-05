@@ -1024,8 +1024,7 @@ static void SetGraphicsDynamicParams(const CommandBuffer& buffer, const CommandR
 			scissor.extent = {0, 0};
 		}
 	}
-	vk_buffer.setViewportWithCount(viewport_count, viewports.data());
-	vk_buffer.setScissorWithCount(viewport_count, scissors.data());
+	buffer.SetGuestViewportsAndScissors(vk_buffer, viewport_count, viewports.data(), scissors.data());
 
 	float line_width = ctx.GetLineWidth();
 	if (line_width != 1.0f) {

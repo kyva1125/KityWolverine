@@ -993,6 +993,7 @@ CommandBuffer& CommandScheduler::BeginCommand() {
 	const CpuCost::Phase cpu_phase_("Scheduler::BeginCommand");
 	EXIT_IF(!m_command.IsInvalid());
 	m_command.m_open = true;
+	m_command.m_viewport_scissor_valid = false;
 	m_command_serial++;       // v445d: a new command buffer:
 	m_compute_state_serial++; // nothing is bound in it
 	// Ticks are allocated in submit order, so this command buffer will be submitted with the
@@ -1287,6 +1288,7 @@ void CommandScheduler::DispatchChunk() {
 }
 
 vk::CommandBuffer CommandScheduler::DrainRecording() {
+	m_command.m_viewport_scissor_valid = false; // The native handle escapes to the caller.
 	m_compute_state_serial++; // whoever asked records directly: the compute bind point may change
 	if (!m_threaded) {
 		return m_command.m_buffer;
