@@ -1,0 +1,261 @@
+// Built by verificar_viewport.py. Git supplies the candidate's methods at the marked sites.
+#include <vulkan/vulkan_core.h>
+#include <array>
+#include <chrono>
+#include <condition_variable>
+#include <cstdint>
+#include <cstdio>
+#include <cstdlib>
+#include <cstring>
+#include <deque>
+#include <functional>
+#include <iostream>
+#include <mutex>
+#include <stdexcept>
+#include <string>
+#include <string_view>
+#include <thread>
+#include <type_traits>
+#include <vector>
+
+using vkViewport = VkViewport;
+using vkScissor = VkRect2D;
+
+// A native Vulkan command buffer can be reused by the pool in the next recording.
+struct NativeState {
+    std::vector<vkViewport> viewports;
+    std::vector<vkScissor> scissors;
+    unsigned viewport_calls = 0, scissor_calls = 0;
+    std::thread::id last_viewport_writer, last_scissor_writer;
+    void discard() { viewports.clear(); scissors.clear(); }
+};
+
+namespace vk {
+using Viewport = VkViewport;
+using Rect2D = VkRect2D;
+enum class Result { eSuccess };
+enum class CommandBufferUsageFlagBits { eOneTimeSubmit };
+struct CommandBufferBeginInfo { CommandBufferUsageFlagBits flags; };
+
+struct CommandBuffer {
+    NativeState* state = nullptr;
+    CommandBuffer() = default;
+    CommandBuffer(std::nullptr_t) {}
+    explicit CommandBuffer(NativeState& target) : state(&target) {}
+    bool operator==(std::nullptr_t) const { return !state; }
+    Result begin(const CommandBufferBeginInfo*) const { state->discard(); return Result::eSuccess; }
+    Result end() const { return Result::eSuccess; }
+    void setViewportWithCount(uint32_t n, const Viewport* data) const {
+        state->viewports.assign(data, data + n);
+        ++state->viewport_calls;
+        state->last_viewport_writer = std::this_thread::get_id();
+    }
+    void setScissorWithCount(uint32_t n, const Rect2D* data) const {
+        state->scissors.assign(data, data + n);
+        ++state->scissor_calls;
+        state->last_scissor_writer = std::this_thread::get_id();
+    }
+};
+}
+
+// The harness only needs command recording. GPU timing, host backtraces and waits are inert.
+#define EXIT_IF(condition) do { if (condition) throw std::logic_error(#condition); } while (false)
+#define EXIT_NOT_IMPLEMENTED(condition) EXIT_IF(condition)
+#define KYTY_PROFILER_FUNCTION() (void)0
+#define LOGF(...) (void)0
+namespace CpuCost { struct Phase { explicit Phase(const char*) {} }; }
+namespace Profiler { enum class Counter { RecordingDrains }; inline void Add(Counter) {} }
+namespace Common::FloorStats {
+struct Counters { uint64_t record_drain_ns = 0, record_drains = 0; };
+inline bool Enabled() { return false; }
+inline Counters& Get() { static Counters counts; return counts; }
+inline void Add(uint64_t& value, uint64_t n) { value += n; }
+}
+bool mutant(const char* name) {
+    const auto* value = std::getenv("VIEWPORT_TEST_MUTANT");
+    return value && !std::strcmp(value, name);
+}
+
+class CommandRecorder;
+class CommandScheduler;
+class CommandBuffer {
+    friend class CommandScheduler;
+    CommandScheduler& m_scheduler;
+    vk::CommandBuffer m_buffer;
+    bool m_rendering = false, m_open = false;
+    /* CACHE_MEMBERS */
+public:
+    explicit CommandBuffer(CommandScheduler& scheduler) : m_scheduler(scheduler) {}
+    bool IsInvalid() const;
+    vk::CommandBuffer Handle() const;
+    CommandRecorder Recorder() const;
+    void Begin();
+    void End() const;
+    void EndRendering() const {}
+    void SetGuestViewportsAndScissors(const CommandRecorder&, uint32_t, const vk::Viewport*, const vk::Rect2D*) const;
+};
+
+class CommandScheduler {
+public:
+    NativeState native;
+    explicit CommandScheduler(bool threaded) : m_command(*this), m_threaded(threaded) {}
+    bool Threaded() const { return m_threaded; }
+    CommandBuffer& BeginCommand();
+    vk::CommandBuffer DrainRecording();
+    void Record(std::function<void(vk::CommandBuffer)> job) { jobs.push_back(std::move(job)); }
+    template<typename T> const T* Stash(const T* p, uint32_t n) {
+        if constexpr (std::is_same_v<T, vk::Viewport>) {
+            return view_stash.emplace_back(p, p + n).data();
+        } else {
+            static_assert(std::is_same_v<T, vk::Rect2D>);
+            return scissor_stash.emplace_back(p, p + n).data();
+        }
+    }
+    void DispatchChunk() {
+        if (jobs.empty()) return;
+        ++m_chunks_dispatched;
+        std::thread worker([&] {
+            for (auto& job : jobs) job(m_worker_buffer);
+        });
+        worker.join();
+        jobs.clear(); view_stash.clear(); scissor_stash.clear();
+        ++m_chunks_executed;
+    }
+    void finish() {
+        m_command.End();
+        DispatchChunk();
+        m_command.m_open = false;
+    }
+private:
+    CommandBuffer m_command;
+    bool m_threaded;
+    struct Pool {
+        NativeState& state;
+        vk::CommandBuffer Commit(uint64_t) { return vk::CommandBuffer(state); }
+    } m_command_pool{native};
+    struct Master {
+        uint64_t CurrentTick() const { return 1; }
+        bool IsFree(uint64_t) const { return true; }
+    } m_master;
+    struct GpuTimer {
+        template<typename F> void Collect(F) const {}
+        unsigned Begin(vk::CommandBuffer) const { return 0; }
+    } timer, *m_gpu_timer = &timer;
+    vk::CommandBuffer m_worker_buffer;
+    unsigned m_timer_slot = 0;
+    uint64_t m_command_serial = 0, m_compute_state_serial = 0, m_drains = 0;
+    uint64_t m_chunks_executed = 0, m_chunks_dispatched = 0;
+    std::mutex m_record_mutex;
+    std::condition_variable m_record_executed;
+    std::deque<std::vector<vk::Viewport>> view_stash;
+    std::deque<std::vector<vk::Rect2D>> scissor_stash;
+    std::vector<std::function<void(vk::CommandBuffer)>> jobs;
+};
+
+class CommandRecorder {
+    CommandScheduler* m_scheduler = nullptr;
+    vk::CommandBuffer m_direct;
+public:
+    CommandRecorder(vk::CommandBuffer direct) : m_direct(direct) {}
+    CommandRecorder(CommandScheduler& scheduler, vk::CommandBuffer direct)
+        : m_scheduler(&scheduler), m_direct(direct) {}
+    bool Threaded() const { return m_direct == nullptr; }
+    /* RECORDER_METHODS */
+};
+
+/* PRODUCTION_METHODS */
+
+template<typename T> bool equal_bytes(const std::vector<T>& a, const std::vector<T>& b) {
+    return a.size() == b.size() && std::memcmp(a.data(), b.data(), a.size() * sizeof(T)) == 0;
+}
+
+void check(bool condition, const std::string& test, const char* detail) {
+    if (!condition) throw std::logic_error(test + ": " + detail);
+}
+
+void exercise(bool threaded, bool cache) {
+    CommandScheduler scheduler(threaded);
+    CommandBuffer* current = &scheduler.BeginCommand();
+    const auto producer = std::this_thread::get_id();
+    const auto suffix = threaded ? "/threaded" : "/direct";
+    std::vector<vk::Viewport> expected_viewports{{0, 0, 640, 360, 0, 1}};
+    std::vector<vk::Rect2D> expected_scissors{{{0, 0}, {640, 360}}};
+    auto draw = [&](const char* label, bool viewport_change, bool scissor_change) {
+        const std::string test = std::string(label) + suffix;
+        const auto vp_before = scheduler.native.viewport_calls, sc_before = scheduler.native.scissor_calls;
+        auto vp_inputs = expected_viewports;
+        auto sc_inputs = expected_scissors;
+        current->SetGuestViewportsAndScissors(current->Recorder(), uint32_t(vp_inputs.size()),
+                                              vp_inputs.data(), sc_inputs.data());
+        // Destroy caller-owned data before the queued setters execute.
+        for (auto& v : vp_inputs) v.width = -123.0f;
+        for (auto& s : sc_inputs) s.offset.x = -999;
+        scheduler.DispatchChunk();
+        check(equal_bytes(scheduler.native.viewports, expected_viewports), test, "viewport nativo incorrecto");
+        check(equal_bytes(scheduler.native.scissors, expected_scissors), test, "tijera nativa incorrecta");
+        check(scheduler.native.viewport_calls - vp_before == (!cache || viewport_change),
+              test, "cantidad de comandos de viewport");
+        check(scheduler.native.scissor_calls - sc_before == (!cache || scissor_change),
+              test, "cantidad de comandos de tijera");
+        if (!cache || viewport_change)
+            check((scheduler.native.last_viewport_writer != producer) == threaded, test, "hilo de viewport");
+        if (!cache || scissor_change)
+            check((scheduler.native.last_scissor_writer != producer) == threaded, test, "hilo de tijera");
+    };
+
+    draw("inicial", true, true);
+    draw("identico", false, false);
+    expected_viewports[0].x = -0.f;
+    draw("signo-del-cero", true, false);
+    ++expected_scissors[0].offset.x;
+    draw("solo-tijera", false, true);
+    expected_viewports.resize(16, expected_viewports[0]);
+    expected_scissors.resize(16, expected_scissors[0]);
+    draw("uno-a-dieciseis", true, true);
+    draw("dieciseis-iguales", false, false);
+    expected_viewports.back().maxDepth = 0.25f;
+    draw("ultimo-viewport", true, false);
+    expected_scissors.back().extent.width = 0;
+    draw("ultima-tijera", false, true);
+    expected_viewports.resize(1); expected_scissors.resize(1);
+    draw("dieciseis-a-uno", true, true);
+
+    // Observe two draws queued in a single chunk. The first sees one value and the next sees
+    // an independently captured value even though the CPU storage is reused and overwritten.
+    if (threaded) {
+        auto v = expected_viewports[0]; auto s = expected_scissors[0];
+        v.width = 333.0f;
+        current->SetGuestViewportsAndScissors(current->Recorder(), 1, &v, &s);
+        bool first_ok = false, second_ok = false;
+        scheduler.Record([&](vk::CommandBuffer h) { first_ok = h.state->viewports.front().width == 333.0f; });
+        v.width = expected_viewports[0].width;
+        current->SetGuestViewportsAndScissors(current->Recorder(), 1, &v, &s);
+        scheduler.Record([&](vk::CommandBuffer h) { second_ok = h.state->viewports.front().width == 640.0f; });
+        v.width = 1234.0f;
+        scheduler.DispatchChunk();
+        check(first_ok && second_ok, std::string("dos-en-cola") + suffix, "orden o captura incorrecta");
+    }
+
+    current->Handle().state->discard(); // Equivalent here to a helper's static pipeline.
+    draw("handle", true, true);
+    scheduler.DrainRecording().state->discard();
+    draw("drain", true, true);
+    scheduler.finish();
+    current = &scheduler.BeginCommand();
+    draw("nuevo", true, true);
+    draw("nuevo-identico", false, false);
+    scheduler.finish();
+}
+
+int main(int argc, char** argv) {
+    try {
+        if (argc != 2) return 2;
+        const bool cache = std::string_view(argv[1]) == "cache";
+        exercise(false, cache);
+        exercise(true, cache);
+        std::cout << "13 comprobaciones por ruta y dos dibujos encolados verificados";
+    } catch (const std::exception& e) {
+        std::cerr << e.what();
+        return 1;
+    }
+}

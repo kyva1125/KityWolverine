@@ -5,6 +5,7 @@
 #include "common/subsystems.h"
 #include "common/threads.h"
 #include "gpu_test_shaders/gpu_test_ms_depth_spv.h"
+#include "gpu_tiler_shaders/fault_buffer_process_spv.h"
 #include "graphics/guest_gpu/command_processor/commandProcessor.h"
 #include "graphics/guest_gpu/command_processor/pm4Dispatch.h"
 #include "graphics/guest_gpu/gpu_defs.h"
@@ -3998,6 +3999,174 @@ public:
     std::printf("[host]    %-32s ok\n", name);
   }
 
+  uint32_t ReadNativeWord(const char *name, CommandScheduler &scheduler,
+                          const Libs::Graphics::Buffer &buffer, uint64_t offset) {
+    auto readback =
+        CreateHostBuffer(name, sizeof(uint32_t),
+                         vk::BufferUsageFlagBits::eTransferDst, {0});
+    const vk::BufferCopy copy{offset, 0, sizeof(uint32_t)};
+    scheduler.Current().Handle().copyBuffer(buffer.Handle(), readback.buffer,
+                                            1, &copy);
+    vk::BufferMemoryBarrier barrier{};
+    barrier.sType = vk::StructureType::eBufferMemoryBarrier;
+    barrier.srcAccessMask = vk::AccessFlagBits::eTransferWrite;
+    barrier.dstAccessMask = vk::AccessFlagBits::eHostRead;
+    barrier.srcQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED;
+    barrier.dstQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED;
+    barrier.buffer = readback.buffer;
+    barrier.size = readback.size;
+    scheduler.Current().Handle().pipelineBarrier(
+        vk::PipelineStageFlagBits::eTransfer,
+        vk::PipelineStageFlagBits::eHost, {}, 0, nullptr, 1, &barrier, 0,
+        nullptr);
+    scheduler.Finish();
+    const auto value = ReadBuffer(name, readback, 1)[0];
+    DestroyBuffer(&readback);
+    return value;
+  }
+
+  void CheckOverlappingMipView() {
+    constexpr const char *name = "OverlappingMipView";
+    constexpr uint64_t base = 0x0000000206200000ull;
+    constexpr uint64_t size = 2ull << 20;
+    EnsureRuntimeContext();
+    RenderContext context(m_runtime_context);
+    auto &scheduler = context.GetCommandScheduler();
+    HW::Context registers{};
+    HW::UserConfig user_config{};
+    HW::Shader shaders{};
+    scheduler.Begin(registers, user_config, shaders);
+    context.InitializeGpu(nullptr);
+    int64_t direct = -1;
+    Require(name, "allocate", LibKernel::Memory::KernelAllocateDirectMemory(
+                0, LibKernel::Memory::KernelGetDirectMemorySize(), size, size, 0, &direct) == 0,
+            "guest allocation failed");
+    void *mapped = reinterpret_cast<void *>(base);
+    Require(name, "map", LibKernel::Memory::KernelMapDirectMemory(
+                &mapped, size, 0x3, 0x10, direct, size) == 0 && mapped == reinterpret_cast<void *>(base),
+            "guest mapping failed");
+    context.MapMemory(base, size);
+    auto &cache = context.GetTextureCache();
+    constexpr uint64_t slice = 4096 + 1024 + 256;
+    auto chain = MakeLinearDesc(base, 2 * slice, vk::Format::eR8Unorm, Prospero::BufferFormat::k8UNorm,
+                                Prospero::ImageType::kColor2D, {64, 64, 1}, 2, 1, 1);
+    chain.info.resources.levels = chain.view_info.level_count = 3;
+    chain.info.mip_layout[0] = {0, 8192, 64, 64};
+    chain.info.mip_layout[1] = {4096, 2048, 32, 32};
+    chain.info.mip_layout[2] = {5120, 512, 16, 16};
+    const auto chain_id = cache.FindImage(chain);
+    constexpr auto child_address = base + slice + 4096;
+    // Frank searches exact overlapping ranges. Put the other format inside the requested mip.
+    auto neighbor = MakeLinearDesc(child_address + 256, 256, vk::Format::eR32Sfloat,
+                                   Prospero::BufferFormat::k32Float, Prospero::ImageType::kColor2D,
+                                   {8, 8, 1}, 1, 4, 1);
+    const auto neighbor_id = cache.FindImage(neighbor);
+    auto view = MakeLinearDesc(child_address, 1024, vk::Format::eR8Unorm, Prospero::BufferFormat::k8UNorm,
+                               Prospero::ImageType::kColor2D, {32, 32, 1}, 1, 1, 1);
+    const auto view_id = cache.FindImage(view);
+    const bool same_chain = view_id == chain_id && neighbor_id != chain_id;
+    std::printf("[host] %s same_chain=%d mip=%u layer=%u\n", name, same_chain,
+                view.view_info.base_level, view.view_info.base_layer);
+    context.UnmapMemory(base, size);
+    scheduler.Finish();
+    context.ShutdownGpu();
+    Require(name, "unmap", LibKernel::Memory::KernelMunmap(base, size) == 0, "unmap failed");
+    Require(name, "release", LibKernel::Memory::KernelReleaseDirectMemory(direct, size) == 0, "release failed");
+    Require(name, "view selection", same_chain && view.view_info.base_level == 1 && view.view_info.base_layer == 1,
+            "later overlap lost the mip or layer of the selected container");
+  }
+
+  void CheckPublishedLargeBuffer(bool retain, bool defer_republish) {
+    constexpr const char *name = "PublishedLargeBuffer";
+    constexpr uint64_t base = 0x0000001210000000ull;
+    constexpr uint64_t size = 2736ull << 20;
+    constexpr uint64_t alignment = 2ull << 20;
+    constexpr uint64_t gpu_word = base + 0x4000;
+    constexpr uint64_t cpu_word = base + size - 0x4000;
+    EnsureRuntimeContext();
+    RenderContext context(m_runtime_context);
+    auto &scheduler = context.GetCommandScheduler();
+    HW::Context registers{};
+    HW::UserConfig user_config{};
+    HW::Shader shaders{};
+    scheduler.Begin(registers, user_config, shaders);
+    context.InitializeGpu(nullptr);
+    int64_t allocation = -1;
+    Require(name, "allocate", LibKernel::Memory::KernelAllocateDirectMemory(
+                0, LibKernel::Memory::KernelGetDirectMemorySize(), size,
+                alignment, 0, &allocation) == 0, "guest allocation failed");
+    void *mapped = reinterpret_cast<void *>(base);
+    Require(name, "map", LibKernel::Memory::KernelMapDirectMemory(
+                &mapped, size, 0x3, 0x10, allocation, alignment) == 0 &&
+                mapped == reinterpret_cast<void *>(base), "guest mapping failed");
+    context.MapMemory(base, size);
+    auto &cache = context.GetBufferCache();
+    BufferCacheTestAccess::SetGarbageCollectionThresholds(cache, 0, 0);
+    for (uint32_t round = 1; round <= 3; ++round) {
+      const auto start = std::chrono::steady_clock::now();
+      auto owner = cache.ObtainBuffer(base, size, false, false);
+      Require(name, "full acquisition", owner.first != nullptr &&
+                  owner.first->Size() >= size, "large backing was not acquired");
+      const uint32_t written = 0x12340000u + round;
+      const uint32_t changed = 0x56780000u + round;
+      (void)cache.ObtainBuffer(gpu_word, sizeof(written), true, false);
+      cache.FillBuffer(gpu_word, sizeof(written), written, false);
+      BufferCacheTestAccess::PresentFrames(cache, 8);
+      cache.RunGarbageCollector();
+      const bool deferred = retain && defer_republish && round > 1;
+      if (deferred) {
+        Require(name, "deferred write is tracked",
+                cache.HasGpuDirtyBytes(gpu_word, sizeof(written)) &&
+                    cache.IsRegionGpuModified(gpu_word, sizeof(written)),
+                "collection lost ownership of a deferred GPU write");
+        cache.ReadMemory(gpu_word, sizeof(written));
+      }
+      uint32_t published = 0;
+      Require(name, "publication", LibKernel::Memory::TryReadBacking(
+                  gpu_word, &published, sizeof(published)) && published == written &&
+                  !cache.HasGpuDirtyBytes(gpu_word, sizeof(written)) &&
+                  (deferred || !cache.IsRegionGpuModified(gpu_word, sizeof(written))),
+              "guest data or ownership was stale after collection");
+      Require(name, "residency", cache.IsRegionRegistered(base, size) == retain,
+              "unexpected registry state after publication");
+      cache.InvalidateMemory(cpu_word, sizeof(changed));
+      LibKernel::Memory::WriteBacking(cpu_word, &changed, sizeof(changed));
+      auto cpu_source = cache.ObtainBufferForImage(cpu_word, sizeof(changed));
+      Require(name, "new CPU data as texture source", cpu_source.first &&
+                  ReadNativeWord(name, scheduler, *cpu_source.first, cpu_source.second) == changed,
+              "the GPU saw stale CPU data");
+      auto gpu_source = cache.ObtainBufferForImage(gpu_word, sizeof(written));
+      Require(name, "preserved GPU data as texture source", gpu_source.first &&
+                  ReadNativeWord(name, scheduler, *gpu_source.first, gpu_source.second) == written,
+              "independent guest write changed the published value");
+      const auto ms = std::chrono::duration<double, std::milli>(
+          std::chrono::steady_clock::now() - start).count();
+      std::printf("[publication-test] round=%u retained=%d elapsed_ms=%.2f\n",
+                  round, static_cast<int>(retain), ms);
+    }
+    // Replacing one guest page must invalidate that page even when the allocation survives.
+    constexpr uint32_t remapped_value = 0xc01df00du;
+    context.UnmapMemory(cpu_word, 0x4000);
+    LibKernel::Memory::WriteBacking(cpu_word, &remapped_value, sizeof(remapped_value));
+    context.MapMemory(cpu_word, 0x4000);
+    auto remapped = cache.ObtainBufferForImage(cpu_word, sizeof(remapped_value));
+    Require(name, "remapped texture source", remapped.first &&
+                ReadNativeWord(name, scheduler, *remapped.first, remapped.second) == remapped_value,
+            "the remapped guest page reused stale GPU data");
+    BufferCacheTestAccess::PresentFrames(cache, 128);
+    cache.RunGarbageCollector();
+    Require(name, "eventual retirement", !cache.IsRegionRegistered(base, size),
+            "unused allocation survived the retention period");
+    context.UnmapMemory(base, size);
+    scheduler.Finish();
+    context.ShutdownGpu();
+    Require(name, "unmap", LibKernel::Memory::KernelMunmap(base, size) == 0,
+            "guest unmap failed");
+    Require(name, "release", LibKernel::Memory::KernelReleaseDirectMemory(allocation, size) == 0,
+            "guest allocation release failed");
+    std::printf("[host]    %-32s ok\n", name);
+  }
+
   void CheckBufferCacheDirtyGarbageCollection() {
     constexpr const char *name = "BufferCacheDirtyGarbageCollection";
     constexpr uintptr_t base = 0x0000000200700000ull;
@@ -4060,31 +4229,6 @@ public:
         Require(name, "dirty allocation", allocation.first != nullptr,
                 "dirty-GC buffer allocation failed");
       };
-      const auto ReadNativeValue =
-          [&](const Libs::Graphics::Buffer &buffer, uint64_t offset) {
-        auto readback =
-            CreateHostBuffer(name, sizeof(uint32_t),
-                             vk::BufferUsageFlagBits::eTransferDst, {0});
-        const vk::BufferCopy copy{offset, 0, sizeof(uint32_t)};
-        scheduler.Current().Handle().copyBuffer(buffer.Handle(), readback.buffer,
-                                                1, &copy);
-        vk::BufferMemoryBarrier barrier{};
-        barrier.sType = vk::StructureType::eBufferMemoryBarrier;
-        barrier.srcAccessMask = vk::AccessFlagBits::eTransferWrite;
-        barrier.dstAccessMask = vk::AccessFlagBits::eHostRead;
-        barrier.srcQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED;
-        barrier.dstQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED;
-        barrier.buffer = readback.buffer;
-        barrier.size = readback.size;
-        scheduler.Current().Handle().pipelineBarrier(
-            vk::PipelineStageFlagBits::eTransfer,
-            vk::PipelineStageFlagBits::eHost, {}, 0, nullptr, 1, &barrier, 0,
-            nullptr);
-        scheduler.Finish();
-        const auto value = ReadBuffer(name, readback, 1)[0];
-        DestroyBuffer(&readback);
-        return value;
-      };
 
       constexpr uint64_t stream_pages = base + 0x18000;
       constexpr uint64_t stream_address = stream_pages + 0x4000 - sizeof(uint32_t);
@@ -4111,8 +4255,8 @@ public:
                   reinterpret_cast<void *>(stream_pages), 0x8000, 0x3) == 0,
               "stream source protection was not restored");
       Require(name, "streamed GPU bytes",
-              ReadNativeValue(*streamed, streamed_offset) == stream_values[0] &&
-                  ReadNativeValue(*streamed, streamed_offset + sizeof(uint32_t)) == stream_values[1],
+              ReadNativeWord(name, scheduler, *streamed, streamed_offset) == stream_values[0] &&
+                  ReadNativeWord(name, scheduler, *streamed, streamed_offset + sizeof(uint32_t)) == stream_values[1],
               "stream commit did not publish both cross-page words to the GPU");
 
       constexpr uint64_t large_copy_source_offset = 0x40000;
@@ -4270,7 +4414,7 @@ public:
         for (const auto address : {stream_begin, caught_address}) {
           Require(
               stream_name, "preserve GPU contents",
-              ReadNativeValue(grown_buffer, grown_buffer.Offset(address)) ==
+              ReadNativeWord(name, scheduler, grown_buffer, grown_buffer.Offset(address)) ==
                   stream_value,
               "stream growth lost GPU-written contents from a merged owner");
         }
@@ -4704,7 +4848,7 @@ public:
               remapped.first == unmap_allocation.first,
               "same-address remap did not synchronize the retained Buffer");
       Require(name, "same-address remap contents",
-              ReadNativeValue(*remapped.first, remapped.second) == remap_value,
+              ReadNativeWord(name, scheduler, *remapped.first, remapped.second) == remap_value,
               "same-address remap reused stale native Buffer bytes");
 
       auto partial_unmap_allocation =
@@ -4743,7 +4887,7 @@ public:
       Require(name, "partial-invalidation survivor", survivor.first != nullptr,
               "cached-buffer remainder was not retained");
       Require(name, "partial-invalidation survivor contents",
-              ReadNativeValue(*survivor.first, survivor.second) ==
+              ReadNativeWord(name, scheduler, *survivor.first, survivor.second) ==
                   partial_unmap_survivor_value,
               "partial invalidation lost disjoint native bytes");
 
@@ -14651,7 +14795,8 @@ public:
 
   Buffer CreateStorageBuffer(const char *shader_name,
                              const std::vector<u32> &initial,
-                             size_t dword_count, bool device_address = false) {
+                             size_t dword_count, bool device_address = false,
+                             vk::BufferUsageFlags extra_usage = {}) {
     Buffer ret;
     ret.size = static_cast<vk::DeviceSize>(std::max<size_t>(dword_count, 1u) *
                                            sizeof(u32));
@@ -14659,7 +14804,7 @@ public:
     vk::BufferCreateInfo buffer_info{};
     buffer_info.sType = vk::StructureType::eBufferCreateInfo;
     buffer_info.size = ret.size;
-    buffer_info.usage = vk::BufferUsageFlagBits::eStorageBuffer;
+    buffer_info.usage = vk::BufferUsageFlagBits::eStorageBuffer | extra_usage;
     if (device_address) {
       buffer_info.usage |= vk::BufferUsageFlagBits::eShaderDeviceAddress;
     }
@@ -16655,7 +16800,325 @@ public:
     return pixel;
   }
 
-  void CheckGpuTilerCpuParity() {
+  void BenchmarkFaultScan() {
+    constexpr const char *name = "FaultScan";
+    constexpr u32 words = BufferCache::CACHING_NUMPAGES / 32;
+    constexpr u32 records = 1024;
+    constexpr size_t guard_words = sizeof(ShaderTrapRecord) / sizeof(u32);
+    constexpr vk::DeviceSize bytes = vk::DeviceSize{words} * sizeof(u32);
+    const auto transfer = vk::BufferUsageFlagBits::eTransferSrc | vk::BufferUsageFlagBits::eTransferDst;
+    auto bitmap = CreateDeviceBuffer(name, bytes + sizeof(ShaderTrapRecord),
+                                     vk::BufferUsageFlagBits::eStorageBuffer | transfer);
+    vk::MemoryRequirements requirements{};
+    m_device.getBufferMemoryRequirements(bitmap.buffer, &requirements);
+    u32 local_type = 0;
+    Require(name, "placement", FindMemoryType(requirements.memoryTypeBits,
+            vk::MemoryPropertyFlagBits::eDeviceLocal, &local_type), "no device-local bitmap");
+    auto staging = CreateStorageBuffer(name, {}, words + guard_words, false, transfer);
+    auto output = CreateStorageBuffer(name, {}, records * 2);
+    const vk::DescriptorSetLayoutBinding bindings[]{
+        {0, vk::DescriptorType::eStorageBuffer, 1, vk::ShaderStageFlagBits::eCompute},
+        {1, vk::DescriptorType::eStorageBuffer, 1, vk::ShaderStageFlagBits::eCompute}};
+    vk::DescriptorSetLayoutCreateInfo descriptors{};
+    descriptors.flags = vk::DescriptorSetLayoutCreateFlagBits::ePushDescriptorKHR;
+    descriptors.bindingCount = 2;
+    descriptors.pBindings = bindings;
+    vk::DescriptorSetLayout descriptor_layout{};
+    RequireVk(name, "layout", m_device.createDescriptorSetLayout(&descriptors, nullptr, &descriptor_layout), "descriptor layout");
+    vk::PipelineLayoutCreateInfo layout_info{};
+    layout_info.setLayoutCount = 1;
+    layout_info.pSetLayouts = &descriptor_layout;
+    vk::PipelineLayout layout{};
+    RequireVk(name, "layout", m_device.createPipelineLayout(&layout_info, nullptr, &layout), "pipeline layout");
+    const auto module = CompileSPV(FAULT_BUFFER_PROCESS_SPV, m_device);
+    std::array<vk::Pipeline, 2> pipelines{};
+    for (vk::Bool32 grouped = 0; grouped < 2; ++grouped) {
+      const vk::SpecializationMapEntry entry{0, 0, sizeof(grouped)};
+      const vk::SpecializationInfo specialization{1, &entry, sizeof(grouped), &grouped};
+      vk::ComputePipelineCreateInfo info{};
+      info.stage.stage = vk::ShaderStageFlagBits::eCompute;
+      info.stage.module = module;
+      info.stage.pName = "main";
+      info.stage.pSpecializationInfo = &specialization;
+      info.layout = layout;
+      RequireVk(name, "pipeline", m_device.createComputePipelines(nullptr, 1, &info, nullptr, &pipelines[grouped]), "compute pipeline");
+    }
+    m_device.destroyShaderModule(module, nullptr);
+    auto families = m_physical_device.getQueueFamilyProperties();
+    const auto valid_bits = families[m_queue_family].timestampValidBits;
+    Require(name, "timing", valid_bits > 0, "queue has no timestamps");
+    const uint64_t mask = UINT64_MAX >> (64 - valid_bits);
+    vk::PhysicalDeviceProperties properties{};
+    m_physical_device.getProperties(&properties);
+    vk::QueryPoolCreateInfo query_info{};
+    query_info.queryType = vk::QueryType::eTimestamp;
+    query_info.queryCount = 2;
+    vk::QueryPool queries{};
+    RequireVk(name, "timing", m_device.createQueryPool(&query_info, nullptr, &queries), "timestamp pool");
+    const vk::DescriptorBufferInfo infos[]{{bitmap.buffer, 0, bytes}, {output.buffer, 0, output.size}};
+    std::array<vk::WriteDescriptorSet, 2> writes{};
+    for (u32 i = 0; i < writes.size(); ++i) {
+      writes[i].dstBinding = i;
+      writes[i].descriptorCount = 1;
+      writes[i].descriptorType = vk::DescriptorType::eStorageBuffer;
+      writes[i].pBufferInfo = &infos[i];
+    }
+    const vk::BufferCopy region{0, 0, bitmap.size};
+    const auto make_bitmap = [&](const std::set<u32>& pages) {
+      std::vector<u32> data(words + guard_words, 0);
+      for (u32 i = 0; i < guard_words; ++i) data[words + i] = 0xabcd0000u + i;
+      for (auto page : pages) data[page / 32] |= 1u << (page % 32);
+      return data;
+    };
+    const auto upload = [&](const std::set<u32>& pages) {
+      WriteBuffer(name, staging, make_bitmap(pages));
+      auto cmd = BeginCommands(name, "initialize");
+      cmd.copyBuffer(staging.buffer, bitmap.buffer, 1, &region);
+      vk::MemoryBarrier ready{};
+      ready.srcAccessMask = vk::AccessFlagBits::eTransferWrite;
+      ready.dstAccessMask = vk::AccessFlagBits::eShaderRead | vk::AccessFlagBits::eShaderWrite;
+      cmd.pipelineBarrier(vk::PipelineStageFlagBits::eTransfer, vk::PipelineStageFlagBits::eComputeShader,
+                          {}, 1, &ready, 0, nullptr, 0, nullptr);
+      EndSubmitAndFree(name, "initialize", cmd);
+    };
+    // Re-scan the same bitmap after overflow. Only its first descriptor range is writable.
+    const auto scan = [&](u32 grouped, std::set<u32>& pending, bool verify_bitmap) {
+      WriteBuffer(name, output, std::vector<u32>(records * 2, 0));
+      auto cmd = BeginCommands(name, "scan");
+      cmd.resetQueryPool(queries, 0, 2);
+      cmd.bindPipeline(vk::PipelineBindPoint::eCompute, pipelines[grouped]);
+      cmd.pushDescriptorSetKHR(vk::PipelineBindPoint::eCompute, layout, 0, 2, writes.data());
+      cmd.writeTimestamp(vk::PipelineStageFlagBits::eTopOfPipe, queries, 0);
+      cmd.dispatch(words / (grouped ? 4 : 1) / 64, 1, 1);
+      cmd.writeTimestamp(vk::PipelineStageFlagBits::eBottomOfPipe, queries, 1);
+      vk::MemoryBarrier visible{};
+      visible.srcAccessMask = vk::AccessFlagBits::eShaderWrite;
+      visible.dstAccessMask = vk::AccessFlagBits::eTransferRead | vk::AccessFlagBits::eHostRead |
+                              vk::AccessFlagBits::eShaderRead | vk::AccessFlagBits::eShaderWrite;
+      cmd.pipelineBarrier(vk::PipelineStageFlagBits::eComputeShader, vk::PipelineStageFlagBits::eTransfer |
+          vk::PipelineStageFlagBits::eHost | vk::PipelineStageFlagBits::eComputeShader, {}, 1, &visible, 0, nullptr, 0, nullptr);
+      if (verify_bitmap) {
+        cmd.copyBuffer(bitmap.buffer, staging.buffer, 1, &region);
+        vk::MemoryBarrier ready{};
+        ready.srcAccessMask = vk::AccessFlagBits::eTransferWrite;
+        ready.dstAccessMask = vk::AccessFlagBits::eHostRead;
+        cmd.pipelineBarrier(vk::PipelineStageFlagBits::eTransfer, vk::PipelineStageFlagBits::eHost,
+                            {}, 1, &ready, 0, nullptr, 0, nullptr);
+      }
+      EndSubmitAndFree(name, "scan", cmd);
+      uint64_t stamps[2]{};
+      RequireVk(name, "timing", m_device.getQueryPoolResults(queries, 0, 2, sizeof(stamps), stamps,
+                sizeof(uint64_t), vk::QueryResultFlagBits::e64), "timestamp results");
+      const auto result = ReadBuffer(name, output, records * 2);
+      const u32 count = std::min(result[0], records - 1);
+      Require(name, "records", count == std::min<size_t>(pending.size(), records - 1), "wrong number of pages");
+      for (u32 i = 1; i <= count; ++i) {
+        const uint64_t address = result[2*i] | (uint64_t{result[2*i + 1]} << 32);
+        const uint64_t page = address >> BufferCache::CACHING_PAGEBITS;
+        Require(name, "records", page < BufferCache::CACHING_NUMPAGES &&
+                (page << BufferCache::CACHING_PAGEBITS) == address && pending.erase(static_cast<u32>(page)) == 1,
+                "invalid, repeated or unexpected page");
+      }
+      if (verify_bitmap) {
+        Require(name, "bitmap", ReadBuffer(name, staging, words + guard_words) == make_bitmap(pending),
+                "unexpected pending bits or modified trap record");
+      }
+      return double((stamps[1] - stamps[0]) & mask) * properties.limits.timestampPeriod * 1e-3;
+    };
+    std::printf("[fault-scan] gpu=%s bitmap=%llu bytes\n", properties.deviceName.data(),
+                static_cast<unsigned long long>(bytes));
+    const std::set<u32> sparse{0, 37, 70, 101, 102, 103, words * 16 + 7, words * 32 - 1};
+    for (const auto& pages : {std::set<u32>{}, sparse}) {
+      for (unsigned block = 0; block < 5; ++block) {
+        for (const u32 grouped : {0u, 1u, 1u, 0u}) {
+          upload(pages);
+          auto pending = pages;
+          const double us = scan(grouped, pending, block == 0);
+          std::printf("[fault-scan] pages=%zu block=%u grouped=%u gpu_us=%.3f\n",
+                      pages.size(), block, grouped, us);
+        }
+      }
+    }
+    std::set<u32> pending;
+    for (u32 i = 0; i < 600; ++i) {
+      pending.insert((3*i + 1) * 32 + i % 31);
+      pending.insert((3*i + 1) * 32 + 31);
+    }
+    upload(pending);
+    scan(1, pending, true);
+    Require(name, "overflow", pending.size() == 177, "first scan must retain 177 pages");
+    scan(1, pending, true);
+    Require(name, "overflow", pending.empty(), "second scan must drain the bitmap");
+    std::puts("[fault-scan] overflow 1200 -> 1023 + 177 pages; bitmap and trap guard verified");
+    m_device.destroyQueryPool(queries, nullptr);
+    for (auto pipeline : pipelines) m_device.destroyPipeline(pipeline, nullptr);
+    m_device.destroyPipelineLayout(layout, nullptr);
+    m_device.destroyDescriptorSetLayout(descriptor_layout, nullptr);
+    DestroyBuffer(&output);
+    DestroyBuffer(&staging);
+    DestroyBuffer(&bitmap);
+  }
+
+  void BenchmarkPackedR8(bool standard) {
+    const char *name = standard ? "StandardR8" : "RenderR8";
+    EnsureRuntimeContext();
+    CommandScheduler scheduler(Renderer(), m_runtime_context);
+    HW::Context registers{};
+    HW::UserConfig config{};
+    HW::Shader shaders{};
+    scheduler.Begin(registers, config, shaders);
+    StreamBuffer params(m_runtime_context, scheduler, MemoryUsage::Stream, 1u << 20);
+    TileManager tiles(m_runtime_context, scheduler, params);
+    GpuTileInfo info{};
+    info.width = info.pitch = standard ? 2048 : 2560;
+    info.height = standard ? 2048 : 1440;
+    info.surface_z = standard ? 0 : 3;
+    info.bytes_per_element = 1;
+    info.family = standard ? TileBlockFamily::Standard4KB : TileBlockFamily::RenderTarget64KB;
+    TileBlockLayout layout{};
+    Require(name, "tile layout", TileGetBlockLayout(info.family, 1, layout), "unknown R8 layout");
+    const auto columns = info.width / layout.block_width;
+    info.linear_size = uint64_t{info.width} * info.height;
+    info.tiled_size = uint64_t{columns} * ((info.height + layout.block_height - 1) / layout.block_height) * layout.block_size;
+    using NativeBuffer = Libs::Graphics::Buffer;
+    NativeBuffer host(m_runtime_context, scheduler, MemoryUsage::Download, 0, Libs::Graphics::AllFlags, info.tiled_size);
+    NativeBuffer source(m_runtime_context, scheduler, standard ? MemoryUsage::Download : MemoryUsage::DeviceLocal,
+                        0, Libs::Graphics::AllFlags, info.tiled_size);
+    Require(name, "source heap", source.IsSystemAllocation() == standard, "R8 source is on the wrong heap");
+    auto *bytes = reinterpret_cast<uint8_t *>(host.Mapped().data());
+    for (uint32_t i = 0; i < info.tiled_size; ++i) bytes[i] = static_cast<uint8_t>((i * 2654435761u) >> 24);
+    std::vector<uint32_t> offsets(layout.block_size);
+    for (uint32_t y = 0; y < layout.block_height; ++y) {
+      for (uint32_t x = 0; x < layout.block_width; ++x) {
+        Require(name, "CPU swizzle", TileGetBlockOffset(layout, x, y, 0, offsets[y * layout.block_width + x]),
+                "CPU layout missing a texel");
+      }
+    }
+    std::vector<uint8_t> expected(info.linear_size);
+    uint32_t slice_xor = 0;
+    Require(name, "slice swizzle", TileGetBlockXor(layout, 0, 0, info.surface_z, slice_xor),
+            "CPU layout missing the R8 slice mask");
+    for (uint32_t y = 0; y < info.height; ++y) {
+      for (uint32_t x = 0; x < info.width; ++x) {
+        const auto block = (y / layout.block_height) * columns + x / layout.block_width;
+        expected[y * info.width + x] = bytes[block * layout.block_size +
+            (slice_xor ^ offsets[(y % layout.block_height) * layout.block_width + x % layout.block_width])];
+      }
+    }
+    host.Flush(0, info.tiled_size);
+    const vk::BufferCopy upload{0, 0, info.tiled_size};
+    scheduler.Current().Handle().copyBuffer(host.Handle(), source.Handle(), 1, &upload);
+    scheduler.Finish();
+    for (unsigned run = 0; run < 10; ++run) {
+      const auto start = std::chrono::steady_clock::now();
+      const auto linear = tiles.Detile(source, 0, info.tiled_size, info.linear_size, {&info, 1},
+                                       ColorTransform::None, TileManager::DetilePadding::Unspecified);
+      scheduler.Finish();
+      const double ms = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - start).count();
+      const vk::BufferCopy read{linear.offset, 0, info.linear_size};
+      auto command = scheduler.Current().Handle();
+      command.copyBuffer(linear.buffer, host.Handle(), 1, &read);
+      vk::MemoryBarrier barrier{};
+      barrier.srcAccessMask = vk::AccessFlagBits::eTransferWrite;
+      barrier.dstAccessMask = vk::AccessFlagBits::eHostRead;
+      command.pipelineBarrier(vk::PipelineStageFlagBits::eTransfer, vk::PipelineStageFlagBits::eHost,
+                              {}, 1, &barrier, 0, nullptr, 0, nullptr);
+      scheduler.Finish();
+      host.Invalidate(0, info.linear_size);
+      Require(name, "CPU parity", std::memcmp(bytes, expected.data(), expected.size()) == 0,
+              "detiled R8 pixels differ from the CPU layout");
+      scheduler.Current().Handle().fillBuffer(linear.buffer, linear.offset, info.linear_size, 0xcdcdcdcdu);
+      scheduler.Finish();
+      std::printf("[%s-r8] run=%u detile=%.4f ms verified=%llu bytes\n", standard ? "standard" : "render", run, ms,
+                  static_cast<unsigned long long>(info.linear_size));
+    }
+  }
+
+  void BenchmarkDetile(bool compare_system_detile, bool small_surface) {
+    const char *name = compare_system_detile ? "SystemDetile" : "DepthAtlas";
+    EnsureRuntimeContext();
+    CommandScheduler scheduler(Renderer(), m_runtime_context);
+    HW::Context registers{};
+    HW::UserConfig user_config{};
+    HW::Shader shaders{};
+    scheduler.Begin(registers, user_config, shaders);
+    StreamBuffer parameters(m_runtime_context, scheduler, MemoryUsage::Stream, 1u << 20);
+    TileManager tiles(m_runtime_context, scheduler, parameters);
+    GpuTileInfo info{};
+    info.family = small_surface ? TileBlockFamily::Standard4KB : TileBlockFamily::Depth64KB;
+    info.bytes_per_element = small_surface ? 1 : 2;
+    info.width = info.pitch = small_surface ? 2048 : 8192;
+    info.height = small_surface ? 2048 : 10240;
+    info.linear_size = info.tiled_size = uint64_t{info.width} * info.height * info.bytes_per_element;
+    Libs::Graphics::Buffer guest(m_runtime_context, scheduler, MemoryUsage::Download, 0,
+                                Libs::Graphics::AllFlags, info.tiled_size);
+    Require(name, "host backing", guest.IsSystemAllocation() && guest.Mapped().size() >= info.tiled_size,
+            "the measured guest buffer must be in mapped system memory");
+    const auto words = info.tiled_size / 4;
+    auto *data = reinterpret_cast<u32 *>(guest.Mapped().data());
+    const auto pattern = [](u32 i) { return (i * 2654435761u) ^ (i >> 13); };
+    for (u32 i = 0; i < words; ++i) data[i] = pattern(i);
+    guest.Flush(0, info.tiled_size);
+    const auto surface = std::span<const GpuTileInfo>(&info, 1);
+    std::unique_ptr<Libs::Graphics::Buffer> stage;
+    if (compare_system_detile) {
+      stage = std::make_unique<Libs::Graphics::Buffer>(
+          m_runtime_context, scheduler, MemoryUsage::DeviceLocal, 0, Libs::Graphics::AllFlags, info.tiled_size);
+      Require(name, "device backing", !stage->IsSystemAllocation(), "expected local VRAM for the staging copy");
+    }
+    using Clock = std::chrono::steady_clock;
+    for (unsigned run = 0; run < (compare_system_detile ? 18u : 4u); ++run) {
+      // Warm each path once, then balance direct/staged order across four ABBA cycles.
+      const bool staged = compare_system_detile &&
+                          (run == 1 || (run >= 2 && ((run - 2) % 4 == 1 || (run - 2) % 4 == 2)));
+      auto start = Clock::now();
+      if (staged) {
+        vk::BufferMemoryBarrier source{};
+        source.srcAccessMask = vk::AccessFlagBits::eMemoryWrite | vk::AccessFlagBits::eHostWrite;
+        source.dstAccessMask = vk::AccessFlagBits::eTransferRead;
+        source.srcQueueFamilyIndex = source.dstQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED;
+        source.buffer = guest.Handle();
+        source.size = info.tiled_size;
+        scheduler.Current().Handle().pipelineBarrier(
+            vk::PipelineStageFlagBits::eAllCommands | vk::PipelineStageFlagBits::eHost,
+            vk::PipelineStageFlagBits::eTransfer, {}, 0, nullptr, 1, &source, 0, nullptr);
+        const vk::BufferCopy region{0, 0, info.tiled_size};
+        scheduler.Current().Handle().copyBuffer(guest.Handle(), stage->Handle(), 1, &region);
+      }
+      // Detile records a transfer-write to shader-read dependency on its source.
+      auto linear = tiles.Detile(staged ? *stage : guest, 0, info.tiled_size, info.linear_size, surface);
+      scheduler.Finish();
+      const double read_ms = std::chrono::duration<double, std::milli>(Clock::now() - start).count();
+      // Overwrite the old result so that a skipped tile cannot pass the check.
+      std::memset(data, 0x5a, info.tiled_size);
+      guest.Flush(0, info.tiled_size);
+      start = Clock::now();
+      tiles.Tile(linear.buffer, linear.offset, linear.size, guest, 0, info.tiled_size, surface);
+      vk::BufferMemoryBarrier barrier{};
+      barrier.srcAccessMask = vk::AccessFlagBits::eShaderWrite;
+      barrier.dstAccessMask = vk::AccessFlagBits::eHostRead;
+      barrier.srcQueueFamilyIndex = barrier.dstQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED;
+      barrier.buffer = guest.Handle();
+      barrier.size = info.tiled_size;
+      scheduler.Current().Handle().pipelineBarrier(vk::PipelineStageFlagBits::eComputeShader,
+          vk::PipelineStageFlagBits::eHost, {}, 0, nullptr, 1, &barrier, 0, nullptr);
+      scheduler.Finish();
+      const double write_ms = std::chrono::duration<double, std::milli>(Clock::now() - start).count();
+      guest.Invalidate(0, info.tiled_size);
+      for (u32 i = 0; i < words; ++i) {
+        if (data[i] != pattern(i)) Fail(name, "round trip", "tiled buffer contents differ");
+      }
+      if (compare_system_detile) {
+        std::printf("[system-detile] run=%u via=%s detile=%.4f ms verified=%llu bytes\n",
+                    run, staged ? "stage" : "direct", read_ms, static_cast<unsigned long long>(info.tiled_size));
+        continue;
+      }
+      std::printf("[depth-atlas] run=%u detile=%.3f ms tile=%.3f ms verified=%llu bytes\n",
+                  run, read_ms, write_ms, static_cast<unsigned long long>(info.tiled_size));
+    }
+  }
+
+  void CheckGpuTilerCpuParity(bool kernels_only = false) {
     constexpr const char *name = "GpuTilerCpuParity";
     EnsureRuntimeContext();
 
@@ -16761,16 +17224,46 @@ public:
               name, padded_linear, AllFlags,
               std::vector<u32>(static_cast<size_t>(padded_linear / sizeof(u32)),
                                0xabababab));
-          const auto result = tile_manager.Detile(input.buffer, 0, padded_tiled,
-                                                  padded_linear, infos);
-          const vk::BufferCopy copy{result.offset, 0, padded_linear};
-          scheduler.Current().Handle().copyBuffer(result.buffer, output.buffer,
-                                                  1, &copy);
-          host_barrier(output.buffer, padded_linear,
-                       vk::PipelineStageFlagBits::eTransfer,
-                       vk::AccessFlagBits::eTransferWrite);
-          scheduler.Finish();
-          *linear = read_bytes(output, linear_capacity);
+          const auto detile_and_read = [&](TileManager::DetilePadding padding) {
+            const auto result = tile_manager.Detile(input.buffer, 0, padded_tiled,
+                padded_linear, infos, ColorTransform::None, padding);
+            const vk::BufferCopy copy{result.offset, 0, padded_linear};
+            scheduler.Current().Handle().copyBuffer(result.buffer, output.buffer, 1, &copy);
+            host_barrier(output.buffer, padded_linear, vk::PipelineStageFlagBits::eTransfer,
+                         vk::AccessFlagBits::eTransferWrite);
+            scheduler.Finish();
+            return read_bytes(output, linear_capacity);
+          };
+          *linear = detile_and_read(TileManager::DetilePadding::Zero);
+
+          // Seed reused memory so a missing write to any uploaded texel is observable.
+          const auto scratch = tile_manager.GetScratchBuffer(padded_linear, input.buffer);
+          scheduler.Current().Handle().fillBuffer(scratch.buffer, 0, scratch.size, 0xa5a5a5a5u);
+          const auto upload = detile_and_read(TileManager::DetilePadding::Unspecified);
+          uint64_t last_active_end = 0;
+          for (const auto &info : infos) {
+            const uint64_t row_stride = uint64_t(info.pitch) * info.bytes_per_element;
+            const uint64_t active = uint64_t(info.width) * info.bytes_per_element;
+            const uint64_t stride = info.linear_slice_stride != 0
+                ? info.linear_slice_stride : row_stride * info.height;
+            for (u32 z = 0; z < info.depth; ++z) {
+              for (u32 y = 0; y < info.height; ++y) {
+                const uint64_t offset = info.linear_offset + z * stride + y * row_stride;
+                Require(name, "detile upload span",
+                        offset <= upload.size() && active <= upload.size() - offset,
+                        "active texels extend past the output");
+                Require(name, "detile active upload bytes",
+                        std::equal(upload.begin() + offset, upload.begin() + offset + active,
+                                   linear->begin() + offset),
+                        "detile with reused padding changed uploaded texels");
+                last_active_end = std::max(last_active_end, offset + active);
+              }
+            }
+          }
+          if (upload.size() >= last_active_end + sizeof(u32)) {
+            Require(name, "detile unused padding", upload.back() == 0xa5,
+                    "detile unexpectedly cleared unused scratch past the final texel");
+          }
           DestroyBuffer(&output);
           DestroyBuffer(&input);
         };
@@ -17125,6 +17618,31 @@ public:
           compare(family_label("tile bytes").c_str(), cpu_tiled, gpu_tiled);
         }
       }
+    }
+
+    // Four full D16 depth blocks, with an unused tile column, linear row
+    // padding, nonzero descriptor-relative offsets and every slice XOR bit.
+    for (u32 slice : {0u, 1u, 2u, 4u, 8u, 15u}) {
+      GpuTileInfo info{};
+      info.family = TileBlockFamily::Depth64KB;
+      info.bytes_per_element = 2;
+      info.width = 512;
+      info.height = 256;
+      info.pitch = 520;
+      info.tiled_width = 768;
+      info.tiled_height = 256;
+      info.tiled_offset = 12;
+      info.tiled_size = 6u * 65536;
+      info.linear_offset = 4;
+      info.linear_size = uint64_t{info.pitch} * info.height * 2;
+      info.surface_z = slice;
+      check_round_trip("full D16 depth blocks", info.tiled_offset + info.tiled_size,
+                       std::span<const GpuTileInfo>(&info, 1));
+    }
+    if (kernels_only) {
+      std::printf("[vulkan] GpuTilerCpuParity kernel bytes matched in both directions across %zu families\n",
+                  std::size(families));
+      return;
     }
 
     // Exercise the real texture-layout/info-building seam for every format
@@ -40221,6 +40739,49 @@ int main(int argc, char **argv) {
 
   std::setvbuf(stdout, nullptr, _IONBF, 0);
   EnsureConfigInitialized();
+  if (argc == 2 && std::strcmp(argv[1], "--published-large-buffer-only") == 0) {
+    const char *mode = std::getenv("KYTY_GC_KEEP_PUBLISHED_LARGE");
+    VulkanHarness vulkan;
+    const char *defer = std::getenv("KYTY_GC_DEFER_REPUBLISH");
+    vulkan.CheckPublishedLargeBuffer(mode != nullptr && std::strcmp(mode, "1") == 0,
+                                     defer != nullptr && std::strcmp(defer, "1") == 0);
+    return 0;
+  }
+  if (argc == 2 && std::strcmp(argv[1], "--overlap-mip-only") == 0) {
+    VulkanHarness vulkan;
+    vulkan.CheckOverlappingMipView();
+    return 0;
+  }
+  if (argc == 2 && std::strcmp(argv[1], "--buffer-cache-range-only") == 0) {
+    VulkanHarness vulkan;
+    vulkan.CheckUnifiedTextureCacheFlow();
+    return 0;
+  }
+  if (argc == 2 && std::strcmp(argv[1], "--fault-scan-benchmark") == 0) {
+    VulkanHarness vulkan;
+    vulkan.BenchmarkFaultScan();
+    return 0;
+  }
+  if (argc == 2 && (std::strcmp(argv[1], "--render-r8-benchmark") == 0 ||
+                    std::strcmp(argv[1], "--standard-r8-benchmark") == 0)) {
+    VulkanHarness vulkan;
+    vulkan.BenchmarkPackedR8(std::strcmp(argv[1], "--standard-r8-benchmark") == 0);
+    return 0;
+  }
+  if (argc == 2 && (std::strcmp(argv[1], "--depth-atlas-benchmark") == 0 ||
+                    std::strcmp(argv[1], "--system-atlas-benchmark") == 0 ||
+                    std::strcmp(argv[1], "--system-detile-benchmark") == 0)) {
+    VulkanHarness vulkan;
+    vulkan.BenchmarkDetile(std::strcmp(argv[1], "--depth-atlas-benchmark") != 0,
+                           std::strcmp(argv[1], "--system-detile-benchmark") == 0);
+    return 0;
+  }
+  if (argc == 2 && (std::strcmp(argv[1], "--gpu-tiler-only") == 0 ||
+                    std::strcmp(argv[1], "--gpu-tiler-kernels-only") == 0)) {
+    VulkanHarness vulkan;
+    vulkan.CheckGpuTilerCpuParity(std::strcmp(argv[1], "--gpu-tiler-kernels-only") == 0);
+    return 0;
+  }
   CheckLeastRecentlyUsedCacheOrdering();
   if (argc == 2 && std::strcmp(argv[1], "--thread-dimensions-only") == 0) {
     VulkanHarness vulkan;
@@ -40653,11 +41214,6 @@ int main(int argc, char **argv) {
     vulkan.CheckStreamBufferRing();
     return 0;
   }
-  if (argc == 2 && std::strcmp(argv[1], "--gpu-tiler-only") == 0) {
-    VulkanHarness vulkan;
-    vulkan.CheckGpuTilerCpuParity();
-    return 0;
-  }
   if (argc == 2 && std::strcmp(argv[1], "--gpu-command-lane-only") == 0) {
     VulkanHarness vulkan;
     vulkan.CheckGpuCommandLane();
@@ -40875,11 +41431,6 @@ int main(int argc, char **argv) {
     CheckDepthTargetFootprints();
     return 0;
   }
-  if (argc == 2 && std::strcmp(argv[1], "--buffer-cache-range-only") == 0) {
-    VulkanHarness vulkan;
-    vulkan.CheckUnifiedTextureCacheFlow();
-    return 0;
-  }
   if (argc == 2 && std::strcmp(argv[1], "--buffer-cache-gc-only") == 0) {
     VulkanHarness vulkan;
     vulkan.CheckBufferCacheDirtyGarbageCollection();
@@ -41076,6 +41627,7 @@ int main(int argc, char **argv) {
   vulkan.CheckGpuTilerCpuParity();
   vulkan.CheckNativeIndirectDispatch();
   CheckComputeLdsLimit(vulkan);
+  vulkan.CheckOverlappingMipView();
   vulkan.CheckUnifiedTextureCacheFlow();
   vulkan.CheckUnifiedImageViewCache();
   vulkan.CheckPackedTextureComponents();

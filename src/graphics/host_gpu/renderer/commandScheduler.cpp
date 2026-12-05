@@ -110,6 +110,7 @@ void OpLatencyWatch(vk::Device device, vk::Semaphore semaphore) {
 		if (device.getSemaphoreCounterValue(semaphore, &value) != vk::Result::eSuccess || value < target) {
 			value = target;
 		}
+		Timeline::Mark("gpu-observed", seen + 1, value);
 		const auto first = value - seen > OpLatency::Slots ? value - OpLatency::Slots + 1 : seen + 1;
 		for (uint64_t tick = first; tick <= value; tick++) {
 			state.done_ns[tick & (OpLatency::Slots - 1)].store(now, std::memory_order_relaxed);
@@ -374,6 +375,11 @@ struct CommandScheduler::GpuTimer {
 	// The recording thread, a new command buffer: its slot, or UINT32_MAX.
 	uint32_t Begin(vk::CommandBuffer command) {
 		if (!pool) return UINT32_MAX;
+		static const bool window_only = [] {
+			const char* value = std::getenv("KYTY_GPU_TIME_WINDOW_ONLY");
+			return value != nullptr && value[0] == '1';
+		}();
+		if (window_only && !Timeline::Active()) return UINT32_MAX;
 		{
 			std::lock_guard lock(mutex);
 			if (pending.size() + open >= Slots) return UINT32_MAX;
@@ -410,6 +416,10 @@ struct CommandScheduler::GpuTimer {
 			                                        sizeof(uint64_t), vk::QueryResultFlagBits::e64) ==
 			        vk::Result::eSuccess &&
 			    stamps[1] >= stamps[0]) {
+				if (Timeline::Active()) {
+					const auto elapsed_ns = static_cast<double>(stamps[1] - stamps[0]) * period_ns;
+					Timeline::Mark("gpu-buffer-ns", pending.front().tick, static_cast<uint64_t>(elapsed_ns));
+				}
 				const auto begin = std::max(stamps[0], last_end);
 				if (stamps[1] > begin) {
 					const double span = static_cast<double>(stamps[1] - begin) * period_ns;

@@ -140,6 +140,36 @@ bool GraphicContext::CreateAllocator() {
 // freed render-target memory. Images larger than a block, or with the pool full beyond its blocks,
 // take the normal path.
 namespace {
+constexpr VkDeviceSize SparsePoolBlockSize = VkDeviceSize {16} << 20u;
+std::mutex g_sparse_pool_mutex;
+std::unordered_map<VmaAllocator, std::array<VmaPool, VK_MAX_MEMORY_TYPES>> g_sparse_pools;
+
+VmaPool SparsePoolFor(VmaAllocator allocator, uint32_t memory_type_bits, const VmaAllocationCreateInfo& info) {
+	static const bool enabled = [] {
+		const char* value = std::getenv("KYTY_SPARSE_MEMORY_POOL");
+		return value && value[0] == '1' && value[1] == '\0';
+	}();
+	if (!enabled) {
+		return VK_NULL_HANDLE;
+	}
+	uint32_t type = 0;
+	if (vmaFindMemoryTypeIndex(allocator, memory_type_bits, &info, &type) != VK_SUCCESS) {
+		return VK_NULL_HANDLE;
+	}
+	std::scoped_lock lock(g_sparse_pool_mutex);
+	auto& pool = g_sparse_pools[allocator][type];
+	if (pool == VK_NULL_HANDLE) {
+		VmaPoolCreateInfo pool_info {};
+		pool_info.memoryTypeIndex = type;
+		pool_info.blockSize       = SparsePoolBlockSize;
+		pool_info.maxBlockCount   = 64; // Grow on demand, up to 1 GiB for this memory type.
+		if (vmaCreatePool(allocator, &pool_info, &pool) != VK_SUCCESS) {
+			return VK_NULL_HANDLE;
+		}
+	}
+	return pool;
+}
+
 std::mutex                                        g_image_pool_mutex;
 std::array<VmaPool, VK_MAX_MEMORY_TYPES>          g_image_pools {};
 std::array<bool, VK_MAX_MEMORY_TYPES>             g_image_pool_failed {};
@@ -219,13 +249,19 @@ std::array<bool, VK_MAX_MEMORY_TYPES>    g_buffer_pool_failed {};
 // unmapped memory behind, as on the console. Returns VK_NULL_HANDLE when off or not eligible.
 VmaPool BufferPoolFor(VmaAllocator allocator, const VkBufferCreateInfo& info,
                       const VmaAllocationCreateInfo& alloc_info) {
+	// Keep at most one 256 MiB block for small guest buffers on a VRAM-limited card.
+	// If it fills, the caller retries the ordinary allocation with its budget check.
+	static const bool fixed = [] {
+		const char* value = std::getenv("KYTY_BUFFER_POOL_FIXED");
+		return value != nullptr && value[0] == '1' && !GpuPoolEnabled();
+	}();
 	static const uint32_t mb = [] {
 		const char* value = std::getenv("KYTY_BUFFER_POOL_MB");
 		const auto  set   = value != nullptr ? static_cast<uint32_t>(std::strtoul(value, nullptr, 10)) : 0u;
 		return set != 0 ? set : (GpuPoolEnabled() ? 2048u : 0u);
 	}();
 	const VkDeviceSize limit = GpuPoolEnabled() ? ImagePoolBlockSize : (VkDeviceSize {64} << 20u);
-	if (mb == 0 || info.size > limit) {
+	if ((!fixed && mb == 0) || info.size > limit) {
 		return VK_NULL_HANDLE;
 	}
 	uint32_t type = 0;
@@ -235,15 +271,33 @@ VmaPool BufferPoolFor(VmaAllocator allocator, const VkBufferCreateInfo& info,
 	}
 	std::scoped_lock lock(g_image_pool_mutex);
 	if (g_buffer_pools[type] == VK_NULL_HANDLE && !g_buffer_pool_failed[type]) {
+		if (fixed) {
+			VkMemoryPropertyFlags properties = 0;
+			vmaGetMemoryTypeProperties(allocator, type, &properties);
+			const bool other_pool = std::any_of(g_buffer_pools.begin(), g_buffer_pools.end(),
+			                                   [](VmaPool pool) { return pool != VK_NULL_HANDLE; });
+			if ((properties & VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT) == 0 || other_pool) {
+				return VK_NULL_HANDLE;
+			}
+		}
 		VmaPoolCreateInfo pool_info {};
 		pool_info.memoryTypeIndex = type;
 		pool_info.blockSize       = ImagePoolBlockSize;
-		pool_info.minBlockCount   = std::max<size_t>(1, (VkDeviceSize {mb} << 20u) / ImagePoolBlockSize);
-		pool_info.maxBlockCount   = 0;
+		pool_info.minBlockCount   = fixed ? 1 : std::max<size_t>(1, (VkDeviceSize {mb} << 20u) / ImagePoolBlockSize);
+		pool_info.maxBlockCount   = fixed ? 1 : 0;
 		const auto result          = vmaCreatePool(allocator, &pool_info, &g_buffer_pools[type]);
 		g_buffer_pool_failed[type] = result != VK_SUCCESS;
 		std::fprintf(stderr, "[buffer-pool] memory type %u: %zu blocks of 256 MB reserved for guest buffers%s\n",
 		             type, pool_info.minBlockCount, result == VK_SUCCESS ? "" : " - FAILED");
+	}
+	if (fixed && g_buffer_pools[type] != VK_NULL_HANDLE) {
+		static uint64_t requests = 0; // protected by g_image_pool_mutex
+		if (++requests % 2048 == 0) {
+			VmaStatistics stats {};
+			vmaGetPoolStatistics(allocator, g_buffer_pools[type], &stats);
+			std::fprintf(stderr, "[fixed-buffer-pool] requests=%" PRIu64 " blocks=%u live=%u bytes=%" PRIu64 "\n",
+			             requests, stats.blockCount, stats.allocationCount, static_cast<uint64_t>(stats.allocationBytes));
+		}
 	}
 	return g_buffer_pools[type];
 }
@@ -251,6 +305,17 @@ VmaPool BufferPoolFor(VmaAllocator allocator, const VkBufferCreateInfo& info,
 void GraphicContext::DestroyAllocator() {
 	if (allocator == nullptr) {
 		return;
+	}
+	{
+		std::scoped_lock lock(g_sparse_pool_mutex);
+		if (auto pools = g_sparse_pools.find(allocator); pools != g_sparse_pools.end()) {
+			for (const auto pool: pools->second) {
+				if (pool != VK_NULL_HANDLE) {
+					vmaDestroyPool(allocator, pool);
+				}
+			}
+			g_sparse_pools.erase(pools);
+		}
 	}
 	for (auto& pool: g_buffer_pools) {
 		if (pool != VK_NULL_HANDLE) {
@@ -1015,6 +1080,8 @@ bool GraphicContext::BindSparseLevels(VulkanImage& image, SparseImageState& stat
 	}
 	VmaAllocationCreateInfo alloc_info {};
 	alloc_info.requiredFlags = VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT;
+	VmaAllocationCreateInfo pooled_info = alloc_info;
+	pooled_info.pool = SparsePoolFor(allocator, state.memory_type_bits, alloc_info);
 	std::vector<vk::SparseImageMemoryBind> binds;
 	std::vector<VmaAllocation>             made;
 	uint64_t                               bytes = 0;
@@ -1025,7 +1092,10 @@ bool GraphicContext::BindSparseLevels(VulkanImage& image, SparseImageState& stat
 		requirements.memoryTypeBits = state.memory_type_bits;
 		VmaAllocation     allocation = nullptr;
 		VmaAllocationInfo placed {};
-		if (vmaAllocateMemory(allocator, &requirements, &alloc_info, &allocation, &placed) != VK_SUCCESS) {
+		// Keep large requests in the ordinary allocator and fall back there if a pool is full.
+		const bool pooled = pooled_info.pool != VK_NULL_HANDLE && size <= SparsePoolBlockSize / 4 &&
+		                    vmaAllocateMemory(allocator, &requirements, &pooled_info, &allocation, &placed) == VK_SUCCESS;
+		if (!pooled && vmaAllocateMemory(allocator, &requirements, &alloc_info, &allocation, &placed) != VK_SUCCESS) {
 			return false;
 		}
 		made.push_back(allocation);
@@ -1179,6 +1249,20 @@ std::string GraphicContext::DescribeFragmentation() const {
 		              static_cast<uint64_t>(free_bytes) >> 20u, type.unusedRangeCount,
 		              type.unusedRangeCount != 0 ? static_cast<uint64_t>(type.unusedRangeSizeMax) >> 20u : 0);
 		text += line;
+	}
+	{
+		std::scoped_lock lock(g_sparse_pool_mutex);
+		if (auto pools = g_sparse_pools.find(allocator); pools != g_sparse_pools.end()) {
+			for (uint32_t i = 0; i < pools->second.size(); ++i) {
+				if (const auto pool = pools->second[i]; pool != VK_NULL_HANDLE) {
+					VmaStatistics stats {};
+					vmaGetPoolStatistics(allocator, pool, &stats);
+					text += " | sparse pool type " + std::to_string(i) + ": " + std::to_string(stats.blockCount) +
+					        " blocks, " + std::to_string(stats.allocationCount) + " allocations, " +
+					        std::to_string(stats.allocationBytes >> 20u) + " MiB";
+				}
+			}
+		}
 	}
 	return text;
 }

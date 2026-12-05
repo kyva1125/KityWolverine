@@ -39,4 +39,5 @@ uint volume_z(uint z) {
 	return ((z & 8u) << 5) ^ ((z & 4u) << 7) ^ ((z & 2u) << 9) ^ ((z & 1u) << 11);
 }
 uint block_offset(uvec3 p) { return rt_offset(p.x, p.y) ^ volume_z(p.z); }
+#define KYTY_PACK_R8
 #include "gpu_tiler_common.inc"

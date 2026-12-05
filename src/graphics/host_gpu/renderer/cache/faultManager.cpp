@@ -7,6 +7,7 @@
 #include "graphics/host_gpu/graphicContext.h"
 #include "graphics/host_gpu/renderer/cache/bufferCache.h"
 #include "graphics/host_gpu/renderer/commandScheduler.h"
+#include "graphics/host_gpu/renderer/syncToggle.h"
 
 #include <atomic>
 #include <cinttypes>
@@ -18,6 +19,7 @@
 #include <bit>
 #include <cinttypes>
 #include <cstring>
+#include <cstdlib>
 #include <limits>
 
 namespace Libs::Graphics {
@@ -27,6 +29,21 @@ namespace {
 constexpr size_t MaxPageFaults       = 1024;
 constexpr size_t PageFaultAreaSize   = MaxPageFaults * sizeof(uint64_t);
 constexpr size_t PageFaultBitsetSize = BufferCache::CACHING_NUMPAGES / 8;
+static_assert(BufferCache::CACHING_NUMPAGES % (128 * 64) == 0);
+
+bool GroupedFaultScanEnabled() {
+	static const bool enabled = [] {
+		const char* value = std::getenv("KYTY_FAULT_SCAN_GROUPED");
+		return value != nullptr && std::strcmp(value, "1") == 0;
+	}();
+	return enabled;
+}
+
+bool AlternateFaultScan() {
+	static const bool alternate = SyncToggle::PeriodSeconds() != 0 &&
+	                              (SyncToggle::ModeMask() & SyncToggle::ModeGroupedFaultScan) != 0;
+	return alternate;
+}
 
 size_t DownloadAreaSize(const GraphicContext& graphics) {
 	const auto& limits = graphics.physical_device_properties.limits;
@@ -73,17 +90,23 @@ FaultManager::FaultManager(GraphicContext& graphics, CommandScheduler& scheduler
 	stage.module = module;
 	stage.pName  = "main";
 	vk::ComputePipelineCreateInfo pipeline_info {};
-	pipeline_info.stage  = stage;
 	pipeline_info.layout = m_fault_process_pipeline_layout;
-	const auto result    = m_graphics.device.createComputePipelines(
-	    nullptr, 1, &pipeline_info, nullptr, &m_fault_process_pipeline);
+	for (vk::Bool32 grouped = 0; grouped < m_fault_process_pipelines.size(); ++grouped) {
+		if (!AlternateFaultScan() && grouped != GroupedFaultScanEnabled()) continue;
+		const vk::SpecializationMapEntry entry {0, 0, sizeof(grouped)};
+		const vk::SpecializationInfo specialization {1, &entry, sizeof(grouped), &grouped};
+		stage.pSpecializationInfo = &specialization;
+		pipeline_info.stage = stage;
+		auto& pipeline = m_fault_process_pipelines[grouped];
+		RequireVulkanSuccess(m_graphics.device.createComputePipelines(nullptr, 1, &pipeline_info, nullptr, &pipeline),
+		                     "create fault-buffer pipeline");
+		SetVulkanObjectNameF(m_graphics.device, pipeline, "{}", grouped ? "Grouped Fault Buffer Parser" : "Fault Buffer Parser");
+	}
 	m_graphics.device.destroyShaderModule(module, nullptr);
-	RequireVulkanSuccess(result, "create fault-buffer pipeline");
-	SetVulkanObjectNameF(m_graphics.device, m_fault_process_pipeline, "Fault Buffer Parser");
 }
 
 FaultManager::~FaultManager() {
-	m_graphics.device.destroyPipeline(m_fault_process_pipeline, nullptr);
+	for (auto pipeline: m_fault_process_pipelines) m_graphics.device.destroyPipeline(pipeline, nullptr);
 	m_graphics.device.destroyPipelineLayout(m_fault_process_pipeline_layout, nullptr);
 	m_graphics.device.destroyDescriptorSetLayout(m_fault_process_desc_layout, nullptr);
 }
@@ -163,12 +186,20 @@ void FaultManager::ProcessFaultBufferImpl(ShaderFaultReport* report) {
 	dependency.bufferMemoryBarrierCount = 1;
 	dependency.pBufferMemoryBarriers    = &pre_barrier;
 	command.pipelineBarrier2(dependency);
-	command.bindPipeline(vk::PipelineBindPoint::eCompute, m_fault_process_pipeline);
+	const bool grouped = AlternateFaultScan() ? SyncToggle::State().load(std::memory_order_relaxed) : GroupedFaultScanEnabled();
+	command.bindPipeline(vk::PipelineBindPoint::eCompute, m_fault_process_pipelines[grouped]);
 	command.pushDescriptorSetKHR(vk::PipelineBindPoint::eCompute, m_fault_process_pipeline_layout,
 	                             0, writes);
-	const auto num_threads    = BufferCache::CACHING_NUMPAGES / 32;
+	const auto num_threads    = BufferCache::CACHING_NUMPAGES / (grouped ? 128 : 32);
 	const auto num_workgroups = (num_threads + 63) / 64;
 	command.dispatch(static_cast<uint32_t>(num_workgroups), 1, 1);
+	if (AlternateFaultScan()) {
+		static thread_local int last_mode = -1;
+		if (last_mode != grouped) {
+			std::fprintf(stderr, "[fault-scan] grouped=%d workgroups=%u\n", int(grouped), static_cast<uint32_t>(num_workgroups));
+			last_mode = grouped;
+		}
+	}
 	const vk::BufferCopy trap_copy {PageFaultBitsetSize, offset + PageFaultAreaSize,
 	                                sizeof(ShaderTrapRecord)};
 	command.copyBuffer(m_fault_buffer.Handle(), m_download_buffer.Handle(), trap_copy);

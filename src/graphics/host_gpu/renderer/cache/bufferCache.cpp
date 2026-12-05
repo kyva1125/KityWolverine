@@ -543,11 +543,28 @@ bool BufferCache::PrepareTableRead(uint64_t vaddr, uint64_t size, BufferId id) {
 	return true;
 }
 
+static bool TraceLargeUploadSize(uint64_t size) {
+	static const bool enabled = [] {
+		const char* value = std::getenv("KYTY_LOG_LARGE_UPLOADS");
+		return value != nullptr && value[0] == '1';
+	}();
+	return size >= (256ull << 20) && enabled;
+}
+
 void BufferCache::Register(BufferId id) {
 	ChangeRegister<true>(id);
 }
 
-void BufferCache::Unregister(BufferId id) {
+void BufferCache::Unregister(BufferId id, const char* reason) {
+	if (id == m_retained_published_buffer) {
+		m_retained_published_buffer = {};
+	}
+	const auto& buffer = m_slot_buffers[id];
+	if (TraceLargeUploadSize(buffer.Size())) {
+		std::fprintf(stderr, "[large-buffer-drop] address=0x%" PRIx64 " bytes=%" PRIu64
+		                     " ticks=%" PRIu64 " reason=%s\n",
+		             buffer.CpuAddress(), buffer.Size(), Common::Timer::QueryPerformanceCounter(), reason);
+	}
 	m_unregister_epoch++;
 	ChangeRegister<false>(id);
 }
@@ -662,17 +679,28 @@ void BufferCache::TouchBuffer(const Buffer& buffer) {
 	}
 }
 
-void BufferCache::DeleteBuffer(BufferId id) {
+void BufferCache::DeleteBuffer(BufferId id, const char* reason) {
 	if (IsBufferInvalid(id)) {
 		return;
 	}
 	if (const auto& buffer = m_slot_buffers[id]; buffer.IsShared()) {
+		static const char* setting = std::getenv("KYTY_PROFILE_SHARED_DROPS");
+		static const bool trace_always = setting != nullptr && std::strcmp(setting, "1") == 0;
+		static const bool trace_window = setting != nullptr && std::strcmp(setting, "timeline") == 0;
+		const bool trace_drops = trace_always || (trace_window && Timeline::Active());
+		double wait_us = 0;
 		// Its GPU-written marks stand for writes into guest memory itself: once those have run,
 		// guest memory is current, and no later download from another buffer may overwrite it.
 		if (const auto found = m_shared_write_ticks.find(buffer.CpuAddress());
 		    found != m_shared_write_ticks.end()) {
 			if (!m_scheduler.IsFree(found->second)) {
+				const auto start = trace_drops ? std::chrono::steady_clock::now()
+				                               : std::chrono::steady_clock::time_point {};
 				m_scheduler.Wait(found->second);
+				if (trace_drops) {
+					wait_us = std::chrono::duration<double, std::micro>(
+					              std::chrono::steady_clock::now() - start).count();
+				}
 			}
 			m_shared_write_ticks.erase(found);
 			std::unique_lock lock(m_dirty_ranges_mutex);
@@ -687,8 +715,12 @@ void BufferCache::DeleteBuffer(BufferId id) {
 		std::fprintf(stderr, "[shared-buffer] dropped 0x%llx+%llu KB\n",
 		             static_cast<unsigned long long>(buffer.CpuAddress()),
 		             static_cast<unsigned long long>(buffer.Size() >> 10u));
+		if (trace_drops) {
+			std::fprintf(stderr, "[shared-drop] address=0x%llx reason=%s gpu_wait_us=%.1f\n",
+			             static_cast<unsigned long long>(buffer.CpuAddress()), reason, wait_us);
+		}
 	}
-	Unregister(id);
+	Unregister(id, reason);
 	// As TextureCache::DeleteImage: earlier command buffers may still use the buffer on the GPU.
 	m_scheduler.DeferRelease([this, id] { ReleaseBuffer(id); });
 }
@@ -781,7 +813,7 @@ bool BufferCache::ShareBuffer(BufferId id, const char* reason) {
 		m_shared_attempts[begin] = 3;
 		return false;
 	}
-	DeleteBuffer(id);
+	DeleteBuffer(id, "promote to shared");
 	Register(shared_id);
 	m_shared_ranges.Add(begin, size);
 	std::fprintf(stderr, "[shared-buffer] shared 0x%llx+%llu KB (%s, attempt %u)\n",
@@ -1058,7 +1090,7 @@ std::pair<Buffer*, uint64_t> BufferCache::SnapshotZoneCrossing(uint64_t vaddr, u
 void BufferCache::DropHostZone(HostZone& zone, const char* reason) {
 	zone.failed = true;
 	if (zone.has_id && !IsBufferInvalid(zone.id)) {
-		DeleteBuffer(zone.id);
+		DeleteBuffer(zone.id, reason);
 	}
 	zone.has_id = false;
 	std::fprintf(stderr, "[host-zone] 0x%llx+0x%llx: normal buffers from now on (%s; path %s)\n",
@@ -1074,6 +1106,12 @@ bool BufferCache::CreateHostZoneBuffer(HostZone& zone) {
 		return true;
 	}
 	zone.has_id = false;
+	static const bool trace_import = [] {
+		const char* value = std::getenv("KYTY_PROFILE_HOST_IMPORT");
+		return value != nullptr && value[0] == '1';
+	}();
+	const auto stamp = [] { return trace_import ? Common::Timer::QueryPerformanceCounter() : uint64_t {0}; };
+	const auto start_tick = stamp();
 	if (HasGpuDirtyBytes(zone.begin, zone.size) ||
 	    m_memory_tracker.IsRegionGpuModified(zone.begin, zone.size)) {
 		DropHostZone(zone, "GPU-written bytes");
@@ -1120,6 +1158,7 @@ bool BufferCache::CreateHostZoneBuffer(HostZone& zone) {
 		}
 		inside.push_back(it->second);
 	}
+	const auto checked_tick = stamp();
 	const auto id = m_slot_buffers.insert(
 	    m_graphics, m_scheduler, zone.begin, const_cast<uint8_t*>(backing),
 	    AllFlags | vk::BufferUsageFlagBits::eShaderDeviceAddress, zone.size, Buffer::ImportHostMemory {});
@@ -1128,8 +1167,9 @@ bool BufferCache::CreateHostZoneBuffer(HostZone& zone) {
 		DropHostZone(zone, "the driver refused the import");
 		return false;
 	}
+	const auto imported_tick = stamp();
 	for (const auto old: inside) {
-		DeleteBuffer(old);
+		DeleteBuffer(old, "replace with host zone");
 	}
 	SetVulkanObjectNameF(m_graphics.device, m_slot_buffers[id].Handle(),
 	                     "Kyty.HostZone[guest=0x{:016x} size=0x{:x}]", zone.begin, zone.size);
@@ -1139,7 +1179,15 @@ bool BufferCache::CreateHostZoneBuffer(HostZone& zone) {
 	zone.has_id = true;
 	// Lift the write protection: the pages stay CPU-dirty and writable, and syncs of a shared
 	// buffer upload nothing.
+	const auto registered_tick = stamp();
 	m_memory_tracker.MarkRegionAsCpuModified(zone.begin, zone.size);
+	if (trace_import) {
+		std::fprintf(stderr, "[host-import-time] addr=0x%" PRIx64 " size=%" PRIu64
+		                     " start=%" PRIu64 " checked=%" PRIu64 " imported=%" PRIu64
+		                     " registered=%" PRIu64 " end=%" PRIu64 " frequency=%" PRIu64 "\n",
+		             zone.begin, zone.size, start_tick, checked_tick, imported_tick, registered_tick,
+		             stamp(), Common::Timer::QueryPerformanceFrequency());
+	}
 	std::fprintf(stderr, "[host-zone] 0x%llx+0x%llx imported (replaced %zu buffers)\n",
 	             static_cast<unsigned long long>(zone.begin),
 	             static_cast<unsigned long long>(zone.size), inside.size());
@@ -1158,7 +1206,7 @@ void BufferCache::UnmapShared(uint64_t vaddr, uint64_t size) {
 		}
 	}
 	for (const auto id: ids) {
-		DeleteBuffer(id);
+		DeleteBuffer(id, "guest unmap");
 		// The caller drained the GPU; the import must not outlive the memory it points into.
 		m_slot_buffers[id].ReleaseImport();
 	}
@@ -1465,6 +1513,18 @@ void BufferCache::DownloadBufferCopies(Buffer& buffer, std::vector<vk::BufferCop
 	                           vk::PipelineStageFlagBits::eHost,
 	                       {}, 0, nullptr, 1, &after, 0, nullptr);
 	// v445t (KYTY_EXACT_WRITE_RANGES_VERIFY): set only around a game-thread readback's download.
+	if constexpr (async) {
+		if (SyncToggle::DownloadRangeTickConfigured()) {
+			uint64_t begin = UINT64_MAX, end = 0;
+			for (const auto& copy: copies) {
+				const uint64_t from = buffer_address + copy.srcOffset;
+				begin = std::min(begin, from);
+				end = std::max<uint64_t>(end, from + copy.size);
+			}
+			// Map() can submit an earlier recording. Use the tick of the recorded copies.
+			m_download_ticks.Record(begin, end, m_scheduler.CurrentTick());
+		}
+	}
 	auto publish = [this, mapped, offset, total_size, buffer_address, verify = m_exact_verify_pending,
 	                copies = std::move(copies), owner = std::move(temporary)] {
 		(owner ? *owner : m_download_buffer).Invalidate(offset, total_size);
@@ -2129,6 +2189,7 @@ void BufferCache::ReadMemory(uint64_t vaddr, uint64_t size, bool is_write) {
 		}
 	} guest_wait_end {guest_wait};
 	// Timeline: the whole read, whatever path it takes.
+	Timeline::Mark("readmem-begin", vaddr, size);
 	struct TimelineEnd {
 		uint64_t vaddr;
 		~TimelineEnd() { Timeline::Mark("readmem-end", vaddr); }
@@ -2361,8 +2422,10 @@ void BufferCache::ReadMemory(uint64_t vaddr, uint64_t size, bool is_write) {
 			return;
 		}
 		const auto wait_begin = std::chrono::steady_clock::now();
+		Timeline::Mark("readback-wait", wait_tick, rm_reason);
 		if ((wait_tick & CopyReadbackMarker) != 0) {
 			const bool current_copy = CompleteCopyReadback(wait_tick);
+			Timeline::Mark("readback-ready", wait_tick, rm_reason);
 			if (guest_wait) {
 				LibKernel::GuestWait::AddTime(
 				    LibKernel::GuestWait::Prim::ReadbackCopy,
@@ -2407,6 +2470,7 @@ void BufferCache::ReadMemory(uint64_t vaddr, uint64_t size, bool is_write) {
 			m_scheduler.GetMasterSemaphore().Wait(wait_tick);
 		}
 		m_scheduler.WaitPriorityOperations(wait_tick);
+		Timeline::Mark("readback-ready", wait_tick, rm_reason);
 		if (guest_wait) {
 			LibKernel::GuestWait::AddTime(
 			    LibKernel::GuestWait::Prim::ReadbackTick,
@@ -2888,7 +2952,21 @@ uint64_t BufferCache::ReadMemoryStep(uint64_t vaddr, uint64_t size, bool is_writ
 				if (t_cause_sample != nullptr && !from_gpu_thread) {
 					t_cause_sample->valid = true;
 				}
-				{ t_rm_reason = 3; return m_last_async_download_tick; }
+				t_rm_reason = 3;
+				if (!from_gpu_thread && SyncToggle::DownloadRangeTickWindow()) {
+					const auto tick = m_download_ticks.WaitTick(page_begin, page_end, m_last_async_download_tick);
+					// A completed old tick cannot make forward progress if another path
+					// still holds these pages. In that case keep the ordinary wait.
+					if (tick < m_last_async_download_tick && !m_scheduler.IsFree(tick)) {
+						static thread_local uint64_t shortened = 0;
+						++shortened;
+						if ((shortened & (shortened - 1)) == 0) {
+							std::fprintf(stderr, "[download-range-tick] shorter waits on this thread=%" PRIu64 "\n", shortened);
+						}
+						return tick;
+					}
+				}
+				return m_last_async_download_tick;
 			}
 			m_scheduler.WaitPriorityOperations(m_last_async_download_tick);
 		}
@@ -3185,6 +3263,20 @@ uint64_t BufferCache::ReadMemoryStep(uint64_t vaddr, uint64_t size, bool is_writ
 		// v445t (KYTY_EXACT_WRITE_RANGES_VERIFY): this download's publication compares its bytes
 		// with the early copy of the narrowed window.
 		m_exact_verify_pending = std::move(exact_verify);
+		static const bool trace_ticks = [] {
+			const char* value = std::getenv("KYTY_READBACK_TICKS");
+			return value != nullptr && value[0] == '1';
+		}();
+		const bool trace_window = trace_ticks && Timeline::Active();
+		uint64_t writer = 0, submitted = 0, completed = 0;
+		if (trace_window) {
+			writer = LatestGpuWriteTick(window_begin, window_end);
+			submitted = m_scheduler.VkSubmittedTick();
+			if (m_graphics.device.getSemaphoreCounterValue(m_scheduler.GetMasterSemaphore().Handle(), &completed) !=
+			    vk::Result::eSuccess) {
+				completed = UINT64_MAX;
+			}
+		}
 		const bool downloaded  = DownloadBufferMemory<true>(buffer, window_begin, window_end - window_begin);
 		m_exact_verify_pending.reset();
 		if (downloaded) {
@@ -3196,6 +3288,11 @@ uint64_t BufferCache::ReadMemoryStep(uint64_t vaddr, uint64_t size, bool is_writ
 			// KYTY_READBACK_RETICK=0 keeps the tick from before the download.
 			if (ReadbackRetick()) {
 				tick = m_scheduler.CurrentTick();
+			}
+			if (trace_window) {
+				Timeline::Mark("rb-writer", tick, writer);
+				Timeline::Mark("rb-submitted", tick, submitted);
+				Timeline::Mark("rb-completed", tick, completed);
 			}
 			(KYTY_SUBMIT_REASON(), m_scheduler.Flush());
 			m_last_async_download_tick = tick;
@@ -3304,7 +3401,7 @@ void BufferCache::JoinOverlap(BufferId new_id, BufferId overlap_id, bool accumul
 	}
 	new_buffer.CopyFrom(m_scheduler.Current(), overlap, 0,
 	                    overlap.CpuAddress() - new_buffer.CpuAddress(), overlap.Size());
-	DeleteBuffer(overlap_id);
+	DeleteBuffer(overlap_id, "merge overlapping buffers");
 }
 
 // KYTY_BUFFER_WINDOW_MB=<n> (step 2, opt-in, power of two): buffers are created at whole n MB
@@ -3915,15 +4012,21 @@ bool BufferCache::SynchronizeBuffer(Buffer& buffer, uint64_t vaddr, uint64_t siz
 			const char* value = std::getenv("KYTY_UPLOAD_BARRIER_BOUNDED");
 			return value != nullptr && value[0] == '1';
 		}();
-		if (bounded && !copies.empty()) {
+		static const bool alternate = SyncToggle::PeriodSeconds() != 0 &&
+		                              (SyncToggle::ModeMask() & SyncToggle::ModeUploadBarrierBounded) != 0;
+		const bool use_span = alternate ? SyncToggle::State().load(std::memory_order_relaxed) : bounded;
+		if ((use_span || Timeline::Active()) && !copies.empty()) {
 			uint64_t first = UINT64_MAX;
 			uint64_t last  = 0;
 			for (const auto& copy: copies) {
 				first = (std::min)(first, static_cast<uint64_t>(copy.dstOffset));
 				last  = (std::max)(last, static_cast<uint64_t>(copy.dstOffset + copy.size));
 			}
-			before.offset = first;
-			before.size   = last - first;
+			Timeline::Mark(use_span ? "upload-span-on" : "upload-span-off", last - first, buffer.Size());
+			if (use_span) {
+				before.offset = first;
+				before.size   = last - first;
+			}
 		}
 		native.pipelineBarrier(vk::PipelineStageFlagBits::eAllCommands,
 		                       vk::PipelineStageFlagBits::eTransfer,
@@ -4189,9 +4292,18 @@ vk::Buffer BufferCache::UploadCopies(Buffer& buffer, std::span<vk::BufferCopy> c
 	}
 
 	KYTY_PROFILER_BLOCK("BufferCache::UploadCopies(temporary)");
+	// Match large temporary allocations and guest reads to the presentation clock.
+	const bool trace = TraceLargeUploadSize(total_size);
+	const auto begin = trace ? Common::Timer::QueryPerformanceCounter() : 0;
 	auto temporary = std::make_unique<Buffer>(m_graphics, m_scheduler, MemoryUsage::Upload, 0,
 	                                         vk::BufferUsageFlagBits::eTransferSrc, total_size);
-	if (const auto bar = ParallelUploadBytes(); bar != 0 && total_size >= bar) {
+	const auto allocated = trace ? Common::Timer::QueryPerformanceCounter() : 0;
+	const auto threshold = ParallelUploadBytes();
+	static const bool toggle_parallel = SyncToggle::PeriodSeconds() != 0 &&
+	                                    (SyncToggle::ModeMask() & SyncToggle::ModeParallelUpload) != 0;
+	const bool parallel = threshold != 0 && total_size >= threshold &&
+	                      (!toggle_parallel || SyncToggle::State().load(std::memory_order_relaxed));
+	if (parallel) {
 		ReadGuestForUploadParallel(buffer.CpuAddress(), temporary->Mapped().data(), copies, total_size);
 	} else {
 		for (const auto& copy: copies) {
@@ -4199,7 +4311,15 @@ vk::Buffer BufferCache::UploadCopies(Buffer& buffer, std::span<vk::BufferCopy> c
 			ReadGuestForUpload(temporary->Mapped().data() + copy.srcOffset, address, copy.size);
 		}
 	}
+	const auto copied = trace ? Common::Timer::QueryPerformanceCounter() : 0;
 	temporary->Flush(0, total_size);
+	if (trace) {
+		std::fprintf(stderr,
+		             "[large-upload] address=0x%" PRIx64 " bytes=%" PRIu64 " ranges=%zu parallel=%d begin=%" PRIu64
+		             " allocated=%" PRIu64 " copied=%" PRIu64 " flushed=%" PRIu64 " frequency=%" PRIu64 "\n",
+		             buffer.CpuAddress(), total_size, copies.size(), static_cast<int>(parallel), begin, allocated, copied,
+		             Common::Timer::QueryPerformanceCounter(), Common::Timer::QueryPerformanceFrequency());
+	}
 	const auto handle = temporary->Handle();
 	m_scheduler.DeferOperation([owner = std::move(temporary)]() mutable { owner.reset(); });
 	return handle;
@@ -5938,12 +6058,25 @@ void BufferCache::MarkGpuWritten(uint64_t vaddr, uint64_t size, bool tracked) {
 			const auto begin = m_slot_buffers[*owner].CpuAddress();
 			const auto bytes = m_slot_buffers[*owner].Size();
 			const auto tick  = m_scheduler.CurrentTick();
-			m_shared_write_ticks[begin] = tick;
+			auto [last_write, inserted] = m_shared_write_ticks.try_emplace(begin, tick);
+			const bool already_queued = !inserted && last_write->second == tick;
+			last_write->second = tick;
 			{
 				std::unique_lock lock(m_dirty_ranges_mutex);
 				m_gpu_modified_ranges.Add(vaddr, size);
 			}
 			WatchGpuWriteDiag(vaddr, size, true);
+			// The first callback for this owner and tick clears the entire owner's range.
+			// Keep recording each written range until that callback runs.
+			if (already_queued && SyncToggle::SharedPublishOnceWindow()) {
+				static thread_local uint64_t skipped = 0;
+				++skipped;
+				if ((skipped & (skipped - 1)) == 0) {
+					std::fprintf(stderr, "[shared-publish] duplicate callbacks skipped on this thread=%" PRIu64 "\n",
+					             skipped);
+				}
+				return;
+			}
 			m_scheduler.DeferOperation([this, begin, bytes, tick] {
 				const auto found = m_shared_write_ticks.find(begin);
 				if (found == m_shared_write_ticks.end() || found->second != tick) {
@@ -6876,6 +7009,9 @@ void BufferCache::RunGarbageCollector() {
 	if (m_total_used_memory < m_trigger_gc_memory) {
 		return;
 	}
+	if (m_eviction_interval.Defer(clock, m_total_used_memory, "buffers")) {
+		return;
+	}
 
 	const bool     aggressive = m_total_used_memory >= m_critical_gc_memory;
 	m_gc_stats.runs++;
@@ -6892,21 +7028,106 @@ void BufferCache::RunGarbageCollector() {
 	Common::Timer         gc_timer;
 	gc_timer.Start();
 	gc_runs++;
+	static const bool keep_host_zones = [] {
+		const char* value = std::getenv("KYTY_GC_KEEP_HOST_ZONES");
+		return value && std::strcmp(value, "1") == 0;
+	}();
+	const bool retain_registered_zones = keep_host_zones || SyncToggle::KeepHostZonesWindow();
+	// Evicting clean system-memory allocations does not release device-local memory.
+	// Give a recently used one eight guest frames when only the pressure override triggered GC.
+	const bool extend_host_age = SyncToggle::HostBufferAgeWindow() &&
+	                             m_total_used_memory < m_base_trigger_gc_memory;
+	static const bool keep_published = [] {
+		const char* value = std::getenv("KYTY_GC_KEEP_PUBLISHED_LARGE");
+		return value != nullptr && std::strcmp(value, "1") == 0;
+	}();
+	static const bool toggle_published = SyncToggle::PeriodSeconds() != 0 &&
+	                                     (SyncToggle::ModeMask() & SyncToggle::ModeKeepPublishedLarge) != 0;
+	const bool retain_published = toggle_published ? SyncToggle::State().load(std::memory_order_relaxed) : keep_published;
+	static const bool defer_republish = [] {
+		const char* value = std::getenv("KYTY_GC_DEFER_REPUBLISH");
+		return value != nullptr && std::strcmp(value, "1") == 0;
+	}();
+	constexpr uint64_t recent_frames = 64;
+	// Only one recent allocation is retained. The caller first publishes all GPU writes and clears
+	// their ownership. Keeping page tracking alive lets later CPU writes dirty just their pages.
+	const auto keep_after_publication = [&](BufferId id, const Buffer& buffer) {
+		if (!retain_published || buffer.IsShared() || buffer.Size() < (1ull << 30) ||
+		    clock - m_lru_cache.LastTouch(buffer.lru_id) >= recent_frames ||
+		    (m_retained_published_buffer && m_retained_published_buffer != id)) {
+			return false;
+		}
+		m_retained_published_buffer = id;
+		if (TraceLargeUploadSize(buffer.Size())) {
+			std::fprintf(stderr, "[large-published-keep] address=0x%" PRIx64 " bytes=%" PRIu64
+			                     " ticks=%" PRIu64 " heap=%s\n", buffer.CpuAddress(), buffer.Size(),
+			             Common::Timer::QueryPerformanceCounter(), buffer.IsSystemAllocation() ? "system" : "local");
+		}
+		gc_retained++;
+		return true;
+	};
+	// Recreating a multi-GiB local buffer can require a complete upload. For experiments,
+	// allow recent clean buffers to survive more guest frames before normal collection.
+	static const uint64_t large_local_age = [] {
+		const char* value = std::getenv("KYTY_GC_LARGE_LOCAL_AGE");
+		if (value == nullptr || *value < '0' || *value > '9') {
+			return uint64_t {0};
+		}
+		char* end = nullptr;
+		const auto frames = std::strtoull(value, &end, 10);
+		return *end == '\0' ? static_cast<uint64_t>(std::min(frames, 64ull)) : uint64_t {0};
+	}();
 	m_lru_cache.ForEachItemBelow(clock - age, [&](BufferId id) {
 		auto& buffer = m_slot_buffers[id];
 		EXIT_IF(buffer.is_deleted);
 		gc_visited++;
+		// A registered host zone imports guest memory. Guest unmap still releases the import.
+		if (retain_registered_zones && buffer.IsShared() &&
+		    std::any_of(m_host_zones.begin(), m_host_zones.end(),
+		                [id](const auto& zone) { return zone.has_id && zone.id == id; })) {
+			gc_retained++;
+			return false;
+		}
 		if (buffer.CpuAddress() == 0) {
 			// See CreateBuffer: the tracker rejects address 0, so this one is never collected.
 			return false;
 		}
 		m_memory_tracker.ValidateGpuDirtyOwnership(m_gpu_modified_ranges, buffer.CpuAddress(),
 		                                           buffer.Size(), "garbage collection");
-		// An aged GPU-dirty buffer is downloaded and dropped under either policy. Retaining it
-		// (the non-aggressive rule before) leaves its GPU-written bytes owning the pages
-		// forever, and the images that share those pages are then re-sourced from the
-		// buffer's stale contents: the world renders black. Measured 2026-09-21.
+		// An aged GPU-dirty buffer must be published and its ownership cleared. Otherwise images
+		// sharing its pages can be sourced from stale contents (black world, 2026-09-21).
 		const bool dirty = m_memory_tracker.IsRegionGpuModified(buffer.CpuAddress(), buffer.Size());
+		// For a retained allocation the next consumer can request its dirty range directly.
+		// Keep ownership tracked until that read, explicit invalidation, or normal retirement.
+		if ((!dirty || defer_republish) && retain_published && id == m_retained_published_buffer &&
+		    clock - m_lru_cache.LastTouch(buffer.lru_id) < recent_frames) {
+			gc_retained++;
+			return false;
+		}
+		if (large_local_age != 0 && !dirty && !buffer.IsSystemAllocation() && buffer.Size() >= (1ull << 30) &&
+		    clock - m_lru_cache.LastTouch(buffer.lru_id) < large_local_age) {
+			if (TraceLargeUploadSize(buffer.Size())) {
+				static std::atomic<uint64_t> deferred {0};
+				const auto count = deferred.fetch_add(1, std::memory_order_relaxed) + 1;
+				if (count <= 4 || count % 64 == 0) {
+					std::fprintf(stderr, "[large-buffer-keep] count=%" PRIu64 " address=0x%" PRIx64
+					                     " bytes=%" PRIu64 " frame=%" PRIu64 " last_touch=%" PRIu64 "\n",
+					             count, buffer.CpuAddress(), buffer.Size(), clock, m_lru_cache.LastTouch(buffer.lru_id));
+				}
+			}
+			gc_retained++;
+			return false;
+		}
+		if (extend_host_age && !dirty && buffer.IsSystemAllocation() &&
+		    clock - m_lru_cache.LastTouch(buffer.lru_id) < 8) {
+			static uint64_t host_age_skips = 0;
+			if (++host_age_skips % 512 == 1) {
+				std::fprintf(stderr, "[host-buffer-age] deferred eviction attempts=%" PRIu64 "\n",
+				             host_age_skips);
+			}
+			gc_retained++;
+			return false;
+		}
 		if (dirty && !DownloadBufferMemory<true>(buffer, buffer.CpuAddress(), buffer.Size())) {
 			// Its pages are still marked GPU-written, but no byte waits for a download: they were
 			// downloaded with another range, or a game thread's asynchronous readback of them is
@@ -6923,13 +7144,18 @@ void BufferCache::RunGarbageCollector() {
 				return false;
 			}
 			m_memory_tracker.UnmarkRegionAsGpuModified(buffer.CpuAddress(), buffer.Size());
+			if (retain_published && !HasGpuDirtyBytes(buffer.CpuAddress(), buffer.Size()) &&
+			    keep_after_publication(id, buffer)) {
+				return false;
+			}
 			m_memory_tracker.UntrackMemory(buffer.CpuAddress(), buffer.Size());
-			DeleteBuffer(id);
+			DeleteBuffer(id, "collect published buffer");
 		} else if (dirty) {
 			dirty_buffers.push_back(id);
+			return ++retire_count == limit;
 		} else {
 			m_memory_tracker.UntrackMemory(buffer.CpuAddress(), buffer.Size());
-			DeleteBuffer(id);
+			DeleteBuffer(id, "collect clean buffer");
 		}
 		gc_deleted++;
 		m_gc_stats.deleted++;
@@ -6979,12 +7205,17 @@ void BufferCache::RunGarbageCollector() {
 		auto& buffer = m_slot_buffers[id];
 		m_memory_tracker.UnmarkRegionAsGpuModified(buffer.CpuAddress(), buffer.Size());
 		if (m_memory_tracker.IsRegionGpuModified(buffer.CpuAddress(), buffer.Size()) ||
-		    m_gpu_modified_ranges.Intersects(buffer.CpuAddress(), buffer.Size())) {
+		    HasGpuDirtyBytes(buffer.CpuAddress(), buffer.Size())) {
 			EXIT("BufferCache: garbage collection retained GPU ownership\n");
 		}
+		if (keep_after_publication(id, buffer)) {
+			continue;
+		}
 		m_memory_tracker.UntrackMemory(buffer.CpuAddress(), buffer.Size());
-		Unregister(id);
+		Unregister(id, "collect after readback");
 		m_slot_buffers.erase(id);
+		gc_deleted++;
+		m_gc_stats.deleted++;
 	}
 }
 

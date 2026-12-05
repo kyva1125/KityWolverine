@@ -14,8 +14,11 @@
 #include <cinttypes>
 #include <cstdio>
 #include <cstdlib>
+#include <filesystem>
+#include <fstream>
 #include <mutex>
 #include <string>
+#include <string_view>
 #include <unordered_map>
 #include <utility>
 #include <vector>
@@ -176,12 +179,26 @@ void ReadBlock(State& state, Block& block) {
 		    vk::QueryResultFlagBits::e64);
 		if (result == vk::Result::eSuccess) {
 			std::lock_guard lock(state.stats_mutex);
+			// Use the timestamps from the existing queries. The enclosing Vulkan timeline
+			// value lets an offline reader select work still ahead of a guest memory read.
+			static std::ofstream tick_trace = [] {
+				const char* path = std::getenv("KYTY_GPU_TICK_FILE");
+				return path != nullptr && *path != '\0' ? std::ofstream(std::filesystem::u8path(path))
+				                                        : std::ofstream {};
+			}();
 			uint64_t        previous_after = 0;
 			const Pair*     previous_pair  = nullptr;
 			for (const auto& pair: block.pairs) {
 				const auto before = values[pair.before];
 				const auto after  = values[pair.after];
 				if (after >= before) {
+					if (tick_trace.is_open()) {
+						const auto site = state.work.find(pair.key);
+						const auto ns = static_cast<uint64_t>(static_cast<double>(after - before) * state.period_ns);
+						tick_trace << block.tick << '\t' << pair.kind << '\t' << pair.key << '\t'
+						           << before << '\t' << after << '\t' << ns << '\t'
+						           << (site == state.work.end() ? "" : site->second.name) << '\n';
+					}
 					auto& stat = state.stats[pair.key];
 					stat.ms += static_cast<double>(after - before) * state.period_ns / 1e6;
 					stat.count++;
@@ -223,6 +240,7 @@ void ReadBlock(State& state, Block& block) {
 				previous_pair  = &pair;
 			}
 			if (!block.pairs.empty()) {
+				if (tick_trace.is_open()) tick_trace.flush();
 				const auto first = values[block.pairs.front().before];
 				const auto last  = values[block.pairs.back().after];
 				if (last >= first) {
@@ -306,7 +324,7 @@ namespace Detail {
 // queries in the current block and returns the first one's index in `pool` (the caller records
 // timestamp, command, timestamp); -1 otherwise.
 int64_t WorkBegin(uint32_t work, uint32_t gap_bit, uint64_t amount, const std::source_location& site,
-                  uint64_t tick, vk::QueryPool& pool) {
+                  uint64_t tick, vk::QueryPool& pool, uint64_t variant) {
 	const bool inside = t_inside;
 	if (inside && work == WorkDispatch) {
 		return -1; // the guest's own dispatch
@@ -314,7 +332,8 @@ int64_t WorkBegin(uint32_t work, uint32_t gap_bit, uint64_t amount, const std::s
 	auto& state = GetState();
 	// The site's key: the file name's address (a literal), the line and the kind.
 	const uint64_t key = ((reinterpret_cast<uint64_t>(site.file_name()) * 0x9e3779b97f4a7c15ull) ^
-	                      (uint64_t {site.line()} << 8u) ^ work) | (uint64_t {1} << 63u);
+	                      (uint64_t {site.line()} << 8u) ^ work ^
+	                      (uint64_t {variant} * 0xd6e8feb86659fd93ull)) | (uint64_t {1} << 63u);
 	{
 		std::lock_guard lock(state.stats_mutex);
 		auto&           entry = state.work[key];
@@ -324,6 +343,9 @@ int64_t WorkBegin(uint32_t work, uint32_t gap_bit, uint64_t amount, const std::s
 				file.erase(0, slash + 1);
 			}
 			entry.name = std::string(WorkNames[work]) + " " + file + ":" + std::to_string(site.line());
+			if (variant != 0) {
+				entry.name += " variant=" + std::to_string(variant);
+			}
 			entry.work = work;
 		}
 		entry.count++;
@@ -585,15 +607,38 @@ void Present(uint64_t frame) {
 	BarrierReason::NoteFrame(); // KYTY_BARRIER_REASON_STATS
 	const auto& window = GetWindow();
 	static const bool census = [&window] {
-		const bool on = window.count != 0 || RenderStats::Enabled();
+		// A single boot can measure FPS before triggering timestamp queries without
+		// counting render commands throughout the preceding gameplay interval.
+		const char* setting = std::getenv("KYTY_GPU_TIMING_WINDOW_ONLY");
+		const bool window_only = setting != nullptr && std::string_view(setting) == "1";
+		const bool on = (window.count != 0 && !window_only) || RenderStats::Enabled();
 		Detail::g_census.store(on, std::memory_order_relaxed);
 		return on;
 	}();
-	if (census) {
+	if (census || Detail::g_active.load(std::memory_order_relaxed)) {
 		ReportWork(GetState());
 	}
 	if (window.count == 0) {
 		return;
+	}
+	// A benchmark can arm this window after visually identifying the scene.
+	static const char* trigger = std::getenv("KYTY_GPU_TIMING_TRIGGER_FILE");
+	static const bool wait_for_scene = trigger != nullptr && *trigger != '\0';
+	static uint64_t first = window.first;
+	static bool armed = !wait_for_scene;
+	if (!armed) {
+		const auto now = std::chrono::steady_clock::now();
+		static std::chrono::steady_clock::time_point next_check {};
+		if (now < next_check) {
+			return;
+		}
+		next_check = now + std::chrono::milliseconds(500);
+		std::error_code error;
+		if (!std::filesystem::is_regular_file(trigger, error)) {
+			return;
+		}
+		first = frame;
+		armed = true;
 	}
 	auto& state = GetState();
 	if (Detail::g_active.load(std::memory_order_relaxed)) {
@@ -741,15 +786,24 @@ void Present(uint64_t frame) {
 		}
 		std::fflush(stderr);
 	}
-	const bool active = frame >= window.first && frame - window.first < window.count;
+	const bool active = frame >= first && frame - first < window.count;
+	// CommandRecorder uses the census gate to time the renderer's own copies and dispatches.
+	// In window-only mode open that gate for the same frames as the timestamp queries.
+	if (!census && active) {
+		Detail::g_census.store(true, std::memory_order_relaxed);
+	}
 	Detail::g_active.store(active, std::memory_order_relaxed);
+	if (!census && !active) {
+		Detail::g_census.store(false, std::memory_order_relaxed);
+	}
 	if (active) {
 		state.window_frames++;
 	}
 	// The window's summary, a few frames after its last one so that their blocks have been read.
-	if (!state.window_printed && frame >= window.first + window.count + 8u && state.window_frames != 0) {
+	if (!state.window_printed && frame >= first && frame - first >= window.count &&
+	    frame - first - window.count >= 8u && state.window_frames != 0) {
 		state.window_printed = true;
-		ReportWindow(state, window.first, state.window_frames);
+		ReportWindow(state, first, state.window_frames);
 	}
 }
 

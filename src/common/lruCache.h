@@ -27,6 +27,8 @@ public:
 		return id;
 	}
 
+	[[nodiscard]] Tick LastTouch(size_t id) const { return m_items[id].tick; }
+
 	void Touch(size_t id, Tick tick) {
 		auto& item = m_items[id];
 		if (item.tick >= tick) {

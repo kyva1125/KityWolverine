@@ -1,0 +1,200 @@
+"""Ejecuta la medición con el perfil instalado cuando la GPU queda libre para Wolverine."""
+from datetime import datetime
+from pathlib import Path
+import argparse
+import subprocess
+import sys
+import time
+import psutil
+
+base = Path(__file__).resolve().parent
+runtime = base.parent
+players = {'robloxplayerbeta.exe', 'kyty_4060.exe'}
+log = base/'espera-roblox.log'
+
+
+def record(message):
+    line = f'{datetime.now().isoformat(timespec="seconds")} {message}'
+    print(line, flush=True)
+    with log.open('a', encoding='utf-8') as stream:
+        stream.write(line+'\n')
+
+
+def active(names):
+    return any((proc.info['name'] or '').lower() in names for proc in psutil.process_iter(['name']))
+
+
+def player_started(trial):
+    private_executable = trial/'runtime/kyty_emulator.exe'
+    for proc in psutil.process_iter(['name']):
+        name = (proc.info['name'] or '').lower()
+        if name in players:
+            return True
+        if name == 'kyty_emulator.exe':
+            try:
+                if Path(proc.exe()).resolve() != private_executable:
+                    return True
+            except psutil.NoSuchProcess:
+                continue
+            except psutil.AccessDenied:
+                return True
+    return False
+
+
+def stop_private_game(trial):
+    pid_file = trial/'proceso.txt'
+    if not pid_file.is_file():
+        return
+    try:
+        game = psutil.Process(int(pid_file.read_text()))
+        if Path(game.exe()).resolve() == trial/'runtime/kyty_emulator.exe':
+            game.terminate()
+    except (psutil.NoSuchProcess, ValueError):
+        pass
+
+
+if __name__ == '__main__':
+    parser = argparse.ArgumentParser()
+    variants = parser.add_mutually_exclusive_group()
+    variants.add_argument('--fps', type=int, choices=range(1,241))
+    variants.add_argument('--diagnostico', action='store_true')
+    variants.add_argument('--lecturas-limpias', action='store_true')
+    parser.add_argument('--precarga-leap', action='store_true')
+    variants.add_argument('--dma-enviado', action='store_true')
+    variants.add_argument('--escala-288', action='store_true')
+    variants.add_argument('--modo-rendimiento', action='store_true')
+    variants.add_argument('--coste-render', action='store_true')
+    variants.add_argument('--coste-cpu', action='store_true')
+    variants.add_argument('--colas-paralelas', action='store_true')
+    variants.add_argument('--viewport', choices=('off', 'on', 'stats'))
+    variants.add_argument('--tirones-shred', action='store_true')
+    variants.add_argument('--inicio-campana', action='store_true')
+    parser.add_argument('--binario-local', choices=('anterior', 'actual', 'sin-reloj'))
+    parser.add_argument('--sin-capturas-intermedias', action='store_true')
+    parser.add_argument('--continuar-canon', action='store_true')
+    options = parser.parse_args()
+    if options.viewport and options.binario_local:
+        parser.error('La caché de viewport se compara con la compilación local de su rama.')
+    if options.viewport == 'stats' and options.sin_capturas_intermedias:
+        parser.error('El censo de viewport usa el tramo corto para verificar actividad.')
+    if options.continuar_canon and not options.sin_capturas_intermedias:
+        parser.error('La continuación del cañón parte del final del recorrido continuo.')
+    if options.inicio_campana and (options.precarga_leap or options.sin_capturas_intermedias or options.continuar_canon):
+        parser.error('La partida nueva tiene su propio recorrido e imágenes del inicio.')
+    if (options.coste_render or options.coste_cpu) and options.sin_capturas_intermedias:
+        parser.error('El perfil de costes usa 16 s de Shred y la imagen de transición para iniciar la medición de GPU.')
+    while True:
+        record('Esperando a que se cierren Roblox y cualquier sesión de juego de Wolverine.')
+        while active(players | {'kyty_emulator.exe'}):
+            time.sleep(8)
+        time.sleep(4)
+        if active(players | {'kyty_emulator.exe'}):
+            continue
+        prefix = f'limite-{options.fps}-' if options.fps else 'despues-roblox-'
+        if options.diagnostico:
+            prefix = 'diagnostico-recorrido-'
+        if options.lecturas_limpias:
+            prefix = 'lecturas-limpias-'
+        if options.dma_enviado:
+            prefix = 'dma-enviado-'
+        if options.escala_288:
+            prefix = 'escala288-'
+        if options.modo_rendimiento:
+            prefix = 'modo-rendimiento-'
+        if options.coste_render:
+            prefix = 'coste-render-'
+        if options.coste_cpu:
+            prefix = 'coste-cpu-'
+        if options.colas_paralelas:
+            prefix = 'colas-paralelas-'
+        if options.viewport:
+            prefix = f'viewport-{options.viewport}-'
+        if options.tirones_shred:
+            prefix = 'tirones-shred-'
+        if options.inicio_campana:
+            prefix = 'inicio-campana-'
+        if options.binario_local:
+            prefix = f'local-{options.binario_local}-' + ('' if prefix == 'despues-roblox-' else prefix)
+        if options.precarga_leap:
+            prefix = 'precarga-leap-' if prefix == 'despues-roblox-' else prefix + 'precarga-leap-'
+        if options.sin_capturas_intermedias:
+            prefix += 'continuo-'
+        name = prefix+datetime.now().strftime('%Y%m%d-%H%M%S')
+        trial = runtime/('estabilidad-5-'+name)
+        record(f'GPU disponible. Iniciando {name}.')
+        build = '--build-local' if options.fps or options.diagnostico or options.binario_local or options.viewport else '--build-4060'
+        if options.binario_local == 'anterior':
+            build = '--build-control-local'
+        elif options.binario_local == 'sin-reloj':
+            build = '--build-sin-reloj'
+        elif options.viewport in ('off', 'on'):
+            build = '--build-viewport-verificado'
+        command = [sys.executable, '-B', str(base/'probar.py'), name,
+                   '--escala-baja',build,'--cache-jugador','--caches-nvme',
+                   '--medir-disco','--sin-traza','--perfil-jugador','KYTY_GC_KEEP_TILED=1',
+                   'KYTY_GC_DEFER_REPUBLISH=1','KYTY_GC_KEEP_HOST_ZONES=1','KYTY_PRECOMPILE=1',
+                   'KYTY_PRECOMPILE_WAIT=1','KYTY_GPL_WARM=1','KYTY_GPL_WARM_WAIT=1',
+                   'KYTY_PIPELINE_RECIPES=1','KYTY_VMA_BLOCK_MB=64']
+        if options.inicio_campana:
+            command.append('--inicio-campana')
+        else:
+            command.extend(['--probar-ataque','--combate-largo','--precarga-lanzador'])
+        if options.fps:
+            command.append(f'KYTY_PRESENT_FPS_LIMIT={options.fps}')
+        if options.diagnostico:
+            command.extend(['KYTY_FLOOR_LOG=1', 'KYTY_APR_RANGE_TIMES=1', 'KYTY_HITCH_MS=300'])
+        if options.tirones_shred:
+            command.extend(['--medir-paginacion', 'KYTY_FLOOR_LOG=1', 'KYTY_FRAME_TIMES=0',
+                            'KYTY_LONG_FRAME_MS=300', 'KYTY_HITCH_MS=0', 'KYTY_CPU_COST=0'])
+        if options.lecturas_limpias:
+            command.append('KYTY_FAST_FINISH_CLEANREAD=1')
+        if options.precarga_leap:
+            command.append('--precarga-leap')
+        if options.dma_enviado:
+            command.append('KYTY_DMA_INFLIGHT=1')
+        if options.escala_288:
+            command.append('--escala-288')
+        if options.modo_rendimiento:
+            command.append('--modo-rendimiento')
+        if options.colas_paralelas:
+            command.append('KYTY_ASYNC_THREAD=1')
+        if options.viewport:
+            command.append('KYTY_VIEWPORT_CACHE=' + {'off': '0', 'on': '1', 'stats': 'stats'}[options.viewport])
+            if options.viewport == 'stats':
+                command.append('--solo-combate')
+        if options.coste_render or options.coste_cpu:
+            command.extend(['--solo-combate', 'KYTY_CPU_COST=1'])
+        if options.coste_render:
+            command.extend(['KYTY_GPU_TIMING=0:24', 'KYTY_GPU_TIMING_WINDOW_ONLY=1', 'KYTY_GPU_TIMING_TOP=32',
+                            'KYTY_GPU_TIMING_TRIGGER_FILE='+str(trial/'ataque-ventana.txt')])
+        if options.sin_capturas_intermedias:
+            command.append('--sin-capturas-intermedias')
+        if options.continuar_canon:
+            command.append('--continuar-canon')
+        runner = subprocess.Popen(command)
+        interrupted = False
+        while runner.poll() is None:
+            if not interrupted and player_started(trial):
+                interrupted = True
+                record('El jugador volvió a abrir un juego. Liberando la GPU de la prueba.')
+            if interrupted:
+                stop_private_game(trial)
+            time.sleep(2)
+        if interrupted:
+            continue
+        if options.inicio_campana:
+            summary = trial/'inicio-campana-resultado.json'
+            if runner.returncode or not summary.is_file():
+                record(f'Falta el resultado del arranque privado de campaña en {trial.name}.')
+                raise SystemExit(1)
+            subprocess.run([sys.executable, '-B', str(base/'resumen_campana.py'), str(trial)], check=True)
+            record(f'Arranque privado de campaña observado. Revisar {summary}.')
+            break
+        if runner.returncode or not (trial/'seguimiento-fin.png').is_file():
+            record(f'La prueba terminó incompleta. Revisar {trial.name}.')
+            raise SystemExit(1)
+        subprocess.run([sys.executable,'-B',str(base/'medir.py'),str(trial)],check=True)
+        if options.continuar_canon:
+            subprocess.run([sys.executable, '-B', str(base/'resumen_campana.py'), str(trial)], check=True)
+        record(f'Medición completa. Resultado en {trial/"resultado.json"}.')
+        break

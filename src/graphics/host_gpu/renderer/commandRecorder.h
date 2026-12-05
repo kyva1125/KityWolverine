@@ -41,7 +41,7 @@ public:
 	// and the command, as before.
 	template <typename Record>
 	void InternalWork(GpuTiming::Work work, uint32_t gap_bit, uint64_t amount,
-	                  const std::source_location& site, Record&& record) const {
+	                  const std::source_location& site, Record&& record, uint64_t variant = 0) const {
 		BarrierReason::NoteSite(site, BarrierReason::SiteWork); // KYTY_BARRIER_REASON_STATS
 		if (!GpuTiming::Detail::g_census.load(std::memory_order_relaxed)) {
 			GpuTiming::Note(gap_bit);
@@ -50,7 +50,7 @@ public:
 		}
 		vk::QueryPool pool;
 		const auto    first = GpuTiming::Detail::WorkBegin(
-		    work, gap_bit, amount, site, m_scheduler != nullptr && Threaded() ? m_scheduler->CurrentTick() : 0, pool);
+		    work, gap_bit, amount, site, m_scheduler != nullptr && Threaded() ? m_scheduler->CurrentTick() : 0, pool, variant);
 		if (first >= 0) {
 			writeTimestamp(vk::PipelineStageFlagBits::eBottomOfPipe, pool, static_cast<uint32_t>(first));
 		}
@@ -131,10 +131,11 @@ public:
 			command.drawMeshTasksIndirectEXT(buffer, offset, count, stride);
 		});
 	}
-	void dispatch(uint32_t x, uint32_t y, uint32_t z, std::source_location site = std::source_location::current()) const {
+	void dispatch(uint32_t x, uint32_t y, uint32_t z, std::source_location site = std::source_location::current(),
+	              uint64_t variant = 0) const {
 		InternalWork(GpuTiming::WorkDispatch, GpuTiming::GapDispatch, uint64_t {x} * y * z, site, [&] {
 			Run([=](vk::CommandBuffer command) { command.dispatch(x, y, z); });
-		});
+		}, variant);
 	}
 	// v440 M3: a callable split's launch (KYTY_RT_CALLABLES); the regions are copied.
 	void traceRaysKHR(vk::StridedDeviceAddressRegionKHR raygen, vk::StridedDeviceAddressRegionKHR callable,

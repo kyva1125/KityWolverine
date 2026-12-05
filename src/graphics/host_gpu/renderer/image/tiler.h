@@ -43,6 +43,14 @@ struct GpuTileInfo {
 class TileManager final {
 public:
 	enum class D16Direction { Promote, Demote };
+	enum class DetilePadding { Zero, Unspecified };
+
+	struct TiledBuffer {
+		TiledBuffer(vk::Buffer buffer): handle(buffer) {}
+		TiledBuffer(const Buffer& buffer);
+		vk::Buffer    handle;
+		const Buffer* allocation = nullptr;
+	};
 
 	struct Result {
 		vk::Buffer buffer = nullptr;
@@ -64,12 +72,13 @@ public:
 	KYTY_CLASS_NO_COPY(TileManager);
 
 	// Consume scratch results before the next acquisition, or pass their buffer as input.
-	[[nodiscard]] Result Detile(vk::Buffer tiled, uint64_t tiled_offset, uint64_t tiled_capacity,
+	[[nodiscard]] Result Detile(TiledBuffer tiled, uint64_t tiled_offset, uint64_t tiled_capacity,
 	                            uint64_t linear_capacity, std::span<const GpuTileInfo> infos,
-	                            ColorTransform transform = ColorTransform::None);
-	void Tile(vk::Buffer linear, uint64_t linear_offset, uint64_t linear_capacity, vk::Buffer tiled,
+	                            ColorTransform transform = ColorTransform::None,
+	                            DetilePadding padding = DetilePadding::Zero);
+	void Tile(vk::Buffer linear, uint64_t linear_offset, uint64_t linear_capacity, TiledBuffer tiled,
 	          uint64_t tiled_offset, uint64_t tiled_capacity, std::span<const GpuTileInfo> infos);
-	void TileImage(Image& image, std::span<const vk::BufferImageCopy> regions, vk::Buffer tiled,
+	void TileImage(Image& image, std::span<const vk::BufferImageCopy> regions, TiledBuffer tiled,
 	               uint64_t tiled_offset, uint64_t tiled_capacity, uint64_t linear_capacity,
 	               std::span<const GpuTileInfo> infos,
 	               ColorTransform               transform = ColorTransform::None);
@@ -86,6 +95,8 @@ private:
 	static constexpr uint32_t BytesPerElementCount = 5;
 	static constexpr uint32_t DirectionCount       = 2;
 	static constexpr uint32_t PipelineCount = FamilyCount * BytesPerElementCount * DirectionCount;
+	static constexpr uint32_t PackedRenderR8 = PipelineCount + DirectionCount;
+	static constexpr uint32_t PackedStandardR8 = PackedRenderR8 + 1;
 
 	struct Push {
 		uint32_t src_base;
@@ -124,7 +135,7 @@ private:
 	             std::vector<Dispatch>& dispatches, ColorTransform transform = ColorTransform::None);
 	void Record(vk::Buffer source, uint64_t source_offset, uint64_t source_capacity,
 	            vk::Buffer target, uint64_t target_offset, uint64_t target_capacity,
-	            std::span<Dispatch> dispatches, bool clear_target);
+	            std::span<Dispatch> dispatches, bool clear_target, const Buffer* tiled_allocation);
 	[[nodiscard]] vk::Pipeline GetPipeline(uint32_t slot);
 
 	GraphicContext&                         m_graphics;
@@ -133,7 +144,7 @@ private:
 	std::array<std::unique_ptr<Buffer>, 2>   m_scratch;
 	vk::DescriptorSetLayout                 m_descriptor_layout = nullptr;
 	vk::PipelineLayout                      m_pipeline_layout   = nullptr;
-	std::array<vk::Pipeline, PipelineCount> m_pipelines {};
+	std::array<vk::Pipeline, PackedStandardR8 + 1> m_pipelines {};
 	vk::Pipeline                            m_d16_to_d24      = nullptr;
 	vk::Pipeline                            m_d16_to_d32      = nullptr;
 	vk::Pipeline                            m_d24_to_d16      = nullptr;

@@ -8,6 +8,7 @@
 #include "common/emulatorConfig.h"
 #include "common/logging/log.h"
 #include "common/profiler.h"
+#include "common/timer.h"
 #include "graphics/guest_gpu/gpu_format.h"
 #include "graphics/guest_gpu/tile.h"
 #include "graphics/host_gpu/graphicContext.h"
@@ -19,6 +20,7 @@
 #include "graphics/host_gpu/renderer/render.h"
 #include "graphics/host_gpu/renderer/commandRecorder.h"
 #include "graphics/host_gpu/renderer/imgTrace.h"
+#include "graphics/host_gpu/renderer/syncToggle.h"
 #include "kernel/memory.h"
 
 #include <fmt/format.h>
@@ -460,6 +462,65 @@ void MarkTextureOp(CommandScheduler& scheduler, uint32_t op, const Image& image,
 	                     static_cast<uint32_t>(image.info.data.size),
 	                     image.depth_id ? 1u : image.info.IsDepth() ? 2u : 0u, depth_address);
 }
+
+bool IsDepthAtlasExtent(const ImageInfo& info) {
+	return info.extent.width == 8192 && info.extent.height == 10240 && info.bytes_per_block == 2;
+}
+
+bool TextureRefaultGraceEnabled() {
+	static const bool alternate = SyncToggle::PeriodSeconds() != 0 &&
+	                              (SyncToggle::ModeMask() & SyncToggle::ModeTextureRefaultGrace) != 0;
+	static const bool enabled = [] {
+		const char* value = std::getenv("KYTY_TEXTURE_REFAULT_GRACE");
+		return value != nullptr && std::strcmp(value, "1") == 0;
+	}();
+	return alternate ? SyncToggle::State().load(std::memory_order_relaxed) : enabled;
+}
+
+bool DepthAtlasAgeEnabled() {
+	static const bool alternate = SyncToggle::PeriodSeconds() != 0 &&
+	                              (SyncToggle::ModeMask() & SyncToggle::ModeDepthAtlasAge) != 0;
+	static const bool enabled = [] {
+		const char* value = std::getenv("KYTY_GC_DEPTH_ATLAS_AGE");
+		return value != nullptr && std::strcmp(value, "1") == 0;
+	}();
+	return alternate ? SyncToggle::State().load(std::memory_order_relaxed) : enabled;
+}
+
+// Image uploads consume only the active texels of their VkBufferImageCopy regions.
+// D16 promotion also uses the image width and height, independently of the row pitch.
+TileManager::DetilePadding UploadDetilePadding() {
+	static const bool alternate = SyncToggle::PeriodSeconds() != 0 &&
+	                              (SyncToggle::ModeMask() & SyncToggle::ModeDetileSkipClear) != 0;
+	static const bool enabled = [] {
+		const char* value = std::getenv("KYTY_DETILE_SKIP_CLEAR");
+		return value != nullptr && std::strcmp(value, "1") == 0;
+	}();
+	const bool skip = alternate ? SyncToggle::State().load(std::memory_order_relaxed) : enabled;
+	return skip ? TileManager::DetilePadding::Unspecified : TileManager::DetilePadding::Zero;
+}
+
+// Correlate the two directions of the large D16 conversion with its cache owner.
+// This trace only reads command metadata, never the atlas or guest memory.
+void TraceDepthAtlas(const char* operation, const Image& image, uint64_t address = 0, uint64_t bytes = 0,
+                     const Buffer* buffer = nullptr, uint64_t offset = 0) {
+	static const bool enabled = [] {
+		const char* value = std::getenv("KYTY_TRACE_DEPTH_ATLAS");
+		return value != nullptr && std::strcmp(value, "1") == 0;
+	}();
+	if (!enabled || !IsDepthAtlasExtent(image.info)) return;
+	std::fprintf(stderr, "[depth-atlas] flip=%" PRIu64 " op=%s id=%u image=0x%" PRIxPTR
+	             " guest=0x%" PRIx64 " size=%" PRIu64 " format=%u pitch=%u layers=%u"
+	             " cpu=%d maybe=%d buf=%d gpu=%d owner=%d range=0x%" PRIx64 "+0x%" PRIx64
+	             " buffer=0x%" PRIxPTR " offset=0x%" PRIx64 "\n",
+	             ImgTrace::CurrentFlip(), operation, static_cast<uint32_t>(image.self_id.index),
+	             reinterpret_cast<uintptr_t>(static_cast<VkImage>(image.backing.image)),
+	             image.info.data.address, image.info.data.size, static_cast<uint32_t>(image.backing.format),
+	             image.info.pitch, image.info.resources.layers, int(image.IsDefinitelyCpuDirty()),
+	             int(image.IsMaybeCpuDirty()), int(image.IsBufferModified()), int(image.IsGpuModified()),
+	             int(image.alias_owner), address, bytes,
+	             buffer ? reinterpret_cast<uintptr_t>(static_cast<VkBuffer>(buffer->Handle())) : uintptr_t{0}, offset);
+}
 } // namespace
 
 ImageId TextureCache::InsertImage(const ImageInfo& info) {
@@ -472,6 +533,8 @@ ImageId TextureCache::InsertImage(const ImageInfo& info) {
 		              info.extent.height, static_cast<uint32_t>(info.pixel_format));
 	}
 	m_slot_images[id].self_id = id;
+	TraceDepthAtlas("create", m_slot_images[id]);
+	Timeline::Mark("tex-create", info.data.address, info.data.size);
 	Profiler::Add(Profiler::Counter::ImagesCreated);
 	if (!info.data.Empty()) {
 		RegisterImage(id);
@@ -526,6 +589,7 @@ void TextureCache::UnregisterImage(ImageId id) {
 		}
 	});
 	m_lru_cache.Free(image.lru_id);
+	if (m_refault_grace_active) m_refault_grace.Forget(image.lru_id);
 	const auto accounted = image.AccountedSize();
 	if (accounted > m_total_used_memory) {
 		EXIT("TextureCache: image accounting underflow\n");
@@ -606,6 +670,8 @@ void TextureCache::ReleaseImage(ImageId id) {
 
 void TextureCache::FreeImage(ImageId id) {
 	auto& image = m_slot_images[id];
+	TraceDepthAtlas("free", image);
+	Timeline::Mark("tex-free", image.info.data.address, image.info.data.size);
 	if (image.IsGpuModified()) {
 		image.ClearGpuModified();
 	}
@@ -613,6 +679,7 @@ void TextureCache::FreeImage(ImageId id) {
 }
 
 void TextureCache::TouchImage(Image& image) {
+	image.evict_on_writeback = false;
 	image.frame_accessed_last = m_graphics.presented_frames.load(std::memory_order_relaxed);
 	if (image.registered) {
 		m_lru_cache.Touch(image.lru_id, LruClock());
@@ -620,6 +687,7 @@ void TextureCache::TouchImage(Image& image) {
 }
 
 void TextureCache::MarkAsMaybeDirty(ImageId id, Image& image) {
+	if (!image.IsMaybeCpuDirty()) TraceDepthAtlas("maybe-cpu", image);
 	image.MarkMaybeCpuDirty();
 	if (image.NeedsMaybeCpuHash()) {
 		image.SetMaybeCpuHash(image.HashGuestEdges());
@@ -1359,6 +1427,7 @@ TextureCache::ImageDownload TextureCache::BuildDownload(const Image& image) cons
 
 
 void TextureCache::UploadImage(Image& image, Buffer& source, uint64_t source_offset) {
+	TraceDepthAtlas("upload", image, image.info.data.address, image.info.data.size, &source, source_offset);
 	const CpuCost::Phase cpu_phase_("Texture::Upload");
 	if (Common::FloorStats::Enabled()) {
 		auto& floor = Common::FloorStats::Get();
@@ -1373,6 +1442,16 @@ void TextureCache::UploadImage(Image& image, Buffer& source, uint64_t source_off
 			copy.bufferOffset += linear.offset;
 		}
 		destination.Upload(copies, linear.buffer, linear.offset, linear.size);
+		Timeline::Mark("tex-upload", image.info.data.address, image.info.data.size);
+		if (m_refault_grace_active && image.registered && !image.depth_id && !image.bindless_pinned &&
+		    image.backing.allocation != nullptr &&
+		    m_refault_grace.ConsumeEviction(image.info.data.address, image.info.data.size, LruClock())) {
+			VmaAllocationInfo allocation {};
+			vmaGetAllocationInfo(m_graphics.allocator, image.backing.allocation, &allocation);
+			if (m_refault_grace.Reserve(image.lru_id, allocation.size, LruClock())) {
+				Timeline::Mark("tex-grace-admit", image.info.data.address, allocation.size);
+			}
+		}
 	};
 
 	if (binding != BindingType::DepthTarget) {
@@ -1390,8 +1469,9 @@ void TextureCache::UploadImage(Image& image, Buffer& source, uint64_t source_off
 		}
 		TileManager::Result linear {source.Handle(), source_offset, info.data.size};
 		if (!transfer.tiles.empty()) {
-			linear = m_tiler.Detile(source.Handle(), source_offset, info.data.size,
-			                        transfer.LinearSize(), transfer.tiles, transfer.color_transform);
+			linear = m_tiler.Detile(source, source_offset, info.data.size,
+			                        transfer.LinearSize(), transfer.tiles, transfer.color_transform,
+			                        UploadDetilePadding());
 		} else if (transfer.color_transform != ColorTransform::None) {
 			linear = m_tiler.TransformColor(linear, transfer.color_transform, true);
 		}
@@ -1428,8 +1508,8 @@ void TextureCache::UploadImage(Image& image, Buffer& source, uint64_t source_off
 	TileManager::Result linear {source.Handle(), source_offset, source.Size() - source_offset};
 	if (info.IsTiled()) {
 		const auto tiles = BuildDepthTiles(info);
-		linear =
-		    m_tiler.Detile(source.Handle(), source_offset, info.data.size, info.data.size, tiles);
+		linear = m_tiler.Detile(source, source_offset, info.data.size, info.data.size, tiles,
+		                        ColorTransform::None, UploadDetilePadding());
 	}
 	const auto transfer_bytes = image.depth_id ? 1u : DepthAspectTransferBytes(info.pixel_format);
 	if (transfer_bytes != info.bytes_per_block) {
@@ -1769,6 +1849,7 @@ ImageId TextureCache::FindImage(ImageDesc& desc, bool exact_format) {
 
 		int32_t view_mip   = -1;
 		int32_t view_layer = -1;
+		bool inherited_view = false;
 		if (!result) {
 			for (const auto candidate: candidates) {
 				if (candidate == freed_alias) {
@@ -1777,14 +1858,18 @@ ImageId TextureCache::FindImage(ImageDesc& desc, bool exact_format) {
 				if (const auto* other = m_slot_images.try_get(candidate); other != nullptr && other->depth_id) {
 					continue; // v397: see above
 				}
-				view_mip                = -1;
-				view_layer              = -1;
 				const auto& merged_info = result ? m_slot_images[result].info : desc.info;
 				const auto  overlap     = ResolveOverlap(merged_info, desc.type, candidate, result);
 				if (overlap.image) {
-					result     = overlap.image;
+					result = overlap.image;
+				}
+				// Later candidates are checked against the container. Only a new view changes its subresource.
+				if (overlap.mip >= 0) {
 					view_mip   = overlap.mip;
 					view_layer = overlap.layer;
+					inherited_view = false;
+				} else if (view_mip >= 0) {
+					inherited_view = true;
 				}
 			}
 		}
@@ -1803,6 +1888,8 @@ ImageId TextureCache::FindImage(ImageDesc& desc, bool exact_format) {
 			}
 		}
 		if (!result) {
+			view_mip   = -1;
+			view_layer = -1;
 			result         = InsertImage(desc.info);
 			auto& inserted = m_slot_images[result];
 			if (m_buffer_cache.HasGpuDirtyBytes(inserted.info.data.address,
@@ -1811,6 +1898,29 @@ ImageId TextureCache::FindImage(ImageDesc& desc, bool exact_format) {
 			}
 		}
 		auto& image = m_slot_images[result];
+		if (inherited_view && view_mip >= 0 &&
+		    (static_cast<uint32_t>(view_mip) != desc.view_info.base_level ||
+		     (view_layer >= 0 && static_cast<uint32_t>(view_layer) != desc.view_info.base_layer))) {
+			static const bool alternate = SyncToggle::PeriodSeconds() != 0 &&
+			                              (SyncToggle::ModeMask() & SyncToggle::ModeOverlapView) != 0;
+			const bool preserve = !alternate || SyncToggle::State().load(std::memory_order_relaxed);
+			static const bool trace = std::getenv("KYTY_LOG_OVERLAP_VIEW") != nullptr;
+			if (trace) {
+				// Sample by guest frame to keep the cost bounded on titles that hit this every draw.
+				static thread_local uint64_t last_print = UINT64_MAX;
+				const auto frame = m_graphics.presented_frames.load(std::memory_order_relaxed);
+				if (last_print != frame) {
+					last_print = frame;
+					std::fprintf(stderr, "[overlap-view] frame=%" PRIu64 " address=%" PRIx64
+					             " mip=%d layer=%d preserve=%d ticks=%" PRIu64 "\n",
+					             frame, desc.info.data.address, view_mip, view_layer, preserve ? 1 : 0,
+					             Common::Timer::QueryPerformanceCounter());
+				}
+			}
+			if (!preserve) {
+				view_mip = view_layer = -1;
+			}
+		}
 		if (view_mip >= 0) {
 			desc.view_info.base_level = static_cast<uint32_t>(view_mip);
 		}
@@ -2267,6 +2377,8 @@ void TextureCache::MarkGpuWritten(ImageId id) {
 }
 
 void TextureCache::CommitGpuWrite(Image& image) {
+	if (!image.IsGpuModified() || image.IsBufferModified() || image.IsCpuDirty())
+		TraceDepthAtlas("gpu-owner", image);
 	if (!image.depth_id && image.backing.image == nullptr) {
 		EXIT("TextureCache: GPU writes require a native image or stencil association\n");
 	}
@@ -2288,6 +2400,7 @@ void TextureCache::CommitGpuWrite(Image& image) {
 			}
 			other->alias_owner = false;
 			if (other->IsGpuModified()) {
+				TraceDepthAtlas("alias-superseded", *other, image.info.data.address, image.info.data.size);
 				other->ClearGpuModified();
 			}
 		}
@@ -2486,7 +2599,7 @@ void TextureCache::DownloadDepth(Image& image, Buffer& destination, uint64_t des
 			return;
 		}
 		const auto tiles = BuildDepthTiles(info);
-		m_tiler.TileImage(image, copies, destination.Handle(), destination_offset, info.data.size,
+		m_tiler.TileImage(image, copies, destination, destination_offset, info.data.size,
 		                  info.data.size, tiles);
 		return;
 	}
@@ -2514,7 +2627,7 @@ void TextureCache::DownloadDepth(Image& image, Buffer& destination, uint64_t des
 		return;
 	}
 	const auto tiles = BuildDepthTiles(info);
-	m_tiler.Tile(guest_linear.buffer, guest_linear.offset, info.data.size, destination.Handle(),
+	m_tiler.Tile(guest_linear.buffer, guest_linear.offset, info.data.size, destination,
 	             destination_offset, info.data.size, tiles);
 }
 
@@ -2550,7 +2663,7 @@ void TextureCache::DownloadImage(Image& image, Buffer& destination, uint64_t des
 		return;
 	}
 
-	m_tiler.TileImage(image, texture.regions, destination.Handle(), destination_offset,
+	m_tiler.TileImage(image, texture.regions, destination, destination_offset,
 	                  destination_size, texture.LinearSize(), texture.tiles, transform);
 }
 
@@ -2614,6 +2727,7 @@ bool BufferCache::SynchronizeBufferFromImage(Buffer& buffer, uint64_t vaddr, uin
 			}
 		}
 	}
+	TraceDepthAtlas("download-to-buffer", image, vaddr, size, &buffer, buf_offset);
 	m_texture_cache.DownloadImage(image, buffer, buf_offset, copy_size, std::move(transfer));
 	return true;
 }
@@ -2663,6 +2777,7 @@ bool TextureCache::DownloadImageMemory(ImageId id, bool evicting,
 	}
 	download->Flush(offset, range.size);
 
+	TraceDepthAtlas(evicting ? "evict-to-guest" : "flush-to-guest", image, range.address, range.size, download, offset);
 	DownloadImage(image, *download, offset, range.size, std::move(transfer));
 	vk::BufferMemoryBarrier barrier {};
 	barrier.srcAccessMask = vk::AccessFlagBits::eMemoryWrite | vk::AccessFlagBits::eTransferWrite |
@@ -2719,6 +2834,7 @@ void TextureCache::InvalidateMemoryFromGPU(uint64_t address, uint64_t size) {
 		if (image.info.data.address != address) {
 			continue;
 		}
+		TraceDepthAtlas("gpu-invalidate", image, address, size);
 		if (image.IsGpuModified()) {
 			image.ClearGpuModified();
 		}
@@ -2737,6 +2853,7 @@ void TextureCache::NoteShaderBufferWrite(uint64_t address) {
 		    image.IsBufferModified()) {
 			continue;
 		}
+		TraceDepthAtlas("shader-buffer-write", image, address);
 		image.MarkBufferModified();
 		if (ImgTrace::Overlaps(image.info.data.address, image.info.data.size)) {
 			ImgTrace::Log("buffer-write id=%u 0x%llx %ux%u: refresh from buffer",
@@ -2756,6 +2873,7 @@ void TextureCache::InvalidateCpuAliases(uint64_t address, uint64_t size) {
 			continue;
 		}
 		if (owner->Overlaps(address, size)) {
+			if (!owner->IsDefinitelyCpuDirty()) TraceDepthAtlas("cpu-write", *owner, address, size);
 			owner->InvalidateCpuWrite(address, size);
 			UntrackImage(id);
 			continue;
@@ -2857,6 +2975,8 @@ struct GcSkipStats {
 	uint64_t small_target = 0; // render targets of at most 1024x1024 kept (glyphs, cached layers)
 	uint64_t pending      = 0; // evicted, write-back not landed yet
 	uint64_t revived      = 0; // used again before the write-back landed: stays
+	uint64_t revived_frame_unchanged = 0; // the former last-access frame check would have freed it
+	uint64_t revived_no_present = 0; // of these, no presentation between queueing and collection
 	uint64_t trim_gpu     = 0; // v388: GPU-written images the trim left (it never writes back)
 };
 GcSkipStats g_gc_skip;
@@ -2888,6 +3008,11 @@ void TextureCache::RunGarbageCollector() {
 	std::scoped_lock lock {m_lock};
 	m_gc_tick++;
 	const uint64_t clock = LruClock();
+	const bool grace = TextureRefaultGraceEnabled();
+	if (grace != m_refault_grace_active) {
+		m_refault_grace = {};
+		m_refault_grace_active = grace;
+	}
 	// Evictions whose write-back has landed: free the image now, unless it was used since (then
 	// its pixels are newer than the guest bytes and it stays, as if never a candidate).
 	std::erase_if(m_pending_evictions, [&](const PendingEviction& pending) {
@@ -2899,13 +3024,23 @@ void TextureCache::RunGarbageCollector() {
 		if (image == nullptr || !image->registered || image->info.data.address != pending.address) {
 			return true;
 		}
-		if (image->frame_accessed_last != pending.frame) {
+		if (!image->evict_on_writeback) {
 			g_gc_skip.revived++;
+			if (image->frame_accessed_last == pending.last_access_frame) {
+				g_gc_skip.revived_frame_unchanged++;
+				if (m_graphics.presented_frames.load(std::memory_order_relaxed) == pending.queued_frame) {
+					g_gc_skip.revived_no_present++;
+				}
+			}
 			return true;
 		}
 		const auto freed = image->AccountedSize();
 		g_gc_skip.freed++;
 		g_gc_skip.freed_mb += freed >> 20u;
+		Timeline::Mark("tex-gc-landed", image->info.data.address, image->info.data.size);
+		if (grace && !image->bindless_pinned) {
+			m_refault_grace.RecordEviction(image->info.data.address, image->info.data.size, clock);
+		}
 		FreeImage(pending.id);
 		return true;
 	});
@@ -3013,6 +3148,9 @@ void TextureCache::RunGarbageCollector() {
 		}
 		return;
 	}
+	if (m_eviction_interval.Defer(clock, m_total_used_memory, "images")) {
+		return;
+	}
 	if (m_trim_only) {
 		g_gc_trim_runs++; // v392: passes that looked for images, not every submission past the mark
 	}
@@ -3091,6 +3229,10 @@ void TextureCache::RunGarbageCollector() {
 				g_gc_skip.pending++;
 				continue;
 			}
+			if (grace && !owner->bindless_pinned && m_refault_grace.Keep(owner->lru_id, clock)) {
+				Timeline::Mark("tex-grace-keep", owner->info.data.address, owner->info.data.size);
+				continue;
+			}
 			// Small render targets are the layers the game draws once and samples from then on
 			// (glyph atlases, cached UI): a few MB each, and a lost one is lost text (letters went
 			// missing when they were evicted under "critical", 2026-10-09). They are never evicted;
@@ -3145,6 +3287,24 @@ void TextureCache::RunGarbageCollector() {
 					g_gc_skip.gpu_download++;
 					continue;
 				}
+				// Recreating this atlas in Shred can immediately read back the 160 MiB that
+				// this eviction would write. Age only the GPU-owned native depth surface here.
+				if (DepthAtlasAgeEnabled() && IsDepthAtlasExtent(owner->info) && owner->alias_owner &&
+				    owner->info.IsTiled() && owner->backing.format == vk::Format::eD16Unorm &&
+				    owner->info.data.size == 160 * MiB && owner->info.resources.layers == 1 &&
+				    owner->backing.samples == 1) {
+					const auto frame = m_graphics.presented_frames.load(std::memory_order_relaxed);
+					const auto age_frames = frame - std::min(frame, owner->frame_accessed_last);
+					if (age_frames < 16) {
+						static thread_local uint64_t last_reported = UINT64_MAX;
+						if (last_reported != frame) {
+							TraceDepthAtlas("keep-recent", *owner);
+							last_reported = frame;
+						}
+						g_gc_skip.gpu_tiled++;
+						continue;
+					}
+				}
 				std::shared_ptr<std::atomic<bool>> landed;
 				if (safe && !DownloadImageMemory(id, true, &landed)) {
 					g_gc_skip.gpu_download++;
@@ -3156,8 +3316,11 @@ void TextureCache::RunGarbageCollector() {
 				}
 				// Freed once the write-back has landed (the top of the next run); the bytes count
 				// against this frame's budget now, since they are going.
-				m_pending_evictions.push_back(
-				    {id, owner->info.data.address, owner->frame_accessed_last, std::move(landed)});
+				const auto queued_frame = m_graphics.presented_frames.load(std::memory_order_relaxed);
+				m_pending_evictions.push_back({id, owner->info.data.address, owner->frame_accessed_last,
+				                               queued_frame, std::move(landed)});
+				owner->evict_on_writeback = true;
+				Timeline::Mark("tex-gc-queued", owner->info.data.address, owner->info.data.size);
 				m_evicting.insert(id);
 				if (pressured || aggressive) {
 					--deletions;
@@ -3173,6 +3336,11 @@ void TextureCache::RunGarbageCollector() {
 			g_gc_skip.freed++;
 			g_gc_skip.freed_mb += freed >> 20u;
 			m_trim_freed_bytes_run += freed;
+			Timeline::Mark(m_trim_only ? "tex-gc-trim" : "tex-gc-direct",
+			               owner->info.data.address, owner->info.data.size);
+			if (grace && !owner->bindless_pinned) {
+				m_refault_grace.RecordEviction(owner->info.data.address, owner->info.data.size, clock);
+			}
 			FreeImage(id);
 			if (pressured || aggressive) {
 				--deletions;
@@ -3217,11 +3385,13 @@ void TextureCache::RunGarbageCollector() {
 		LOGF("TexGc: visited=%" PRIu64 " freed=%" PRIu64 " (%" PRIu64 "MB) written_back=%" PRIu64
 		     " gone=%" PRIu64 " depth=%" PRIu64 " gpu_tiled=%" PRIu64 " gpu_unpressured=%" PRIu64
 		     " gpu_download_failed=%" PRIu64 " nothing_old_enough=%" PRIu64 " bindless=%" PRIu64
-		     " small_target=%" PRIu64 " pending=%" PRIu64 " revived=%" PRIu64 "\n",
+		     " small_target=%" PRIu64 " pending=%" PRIu64 " revived=%" PRIu64
+		     " revived_frame_unchanged=%" PRIu64 " revived_no_present=%" PRIu64 "\n",
 		     g_gc_skip.visited, g_gc_skip.freed, g_gc_skip.freed_mb, g_gc_skip.written_back,
 		     g_gc_skip.gone, g_gc_skip.depth, g_gc_skip.gpu_tiled, g_gc_skip.gpu_unpress,
 		     g_gc_skip.gpu_download, g_gc_skip.young, g_gc_skip.bindless, g_gc_skip.small_target,
-		     g_gc_skip.pending, g_gc_skip.revived);
+		     g_gc_skip.pending, g_gc_skip.revived, g_gc_skip.revived_frame_unchanged,
+		     g_gc_skip.revived_no_present);
 		g_gc_skip = {};
 	}
 }
@@ -3292,9 +3462,29 @@ TextureCache::LevelCensus TextureCache::GetLevelCensus() {
 TextureCache::SparseCensus TextureCache::GetSparseCensus() {
 	std::scoped_lock lock {m_lock};
 	SparseCensus     census;
+	static const bool count_memory_blocks = [] {
+		const char* value = std::getenv("KYTY_PROFILE_SPARSE_BLOCKS");
+		return value && std::strcmp(value, "1") == 0;
+	}();
+	struct MemoryBlocks {
+		std::unordered_set<VkDeviceMemory> handles;
+		uint64_t allocations = 0, dedicated = 0, bytes = 0;
+	};
+	std::unordered_map<uint32_t, MemoryBlocks> memory_types;
 	m_slot_images.ForEach([&](ImageId, const Image& image) {
 		if (!image.sparse.sparse) {
 			return;
+		}
+		if (count_memory_blocks) {
+			for (const auto allocation: image.sparse.allocations) {
+				VmaAllocationInfo2 info {};
+				vmaGetAllocationInfo2(m_graphics.allocator, allocation, &info);
+				auto& blocks = memory_types[info.allocationInfo.memoryType];
+				blocks.handles.insert(info.allocationInfo.deviceMemory);
+				blocks.allocations++;
+				blocks.dedicated += info.dedicatedMemory == VK_TRUE;
+				blocks.bytes += info.allocationInfo.size;
+			}
 		}
 		census.images++;
 		census.bound_bytes += image.sparse.bound_bytes;
@@ -3317,6 +3507,11 @@ TextureCache::SparseCensus TextureCache::GetSparseCensus() {
 			census.idle_images += idle != 0 ? 1 : 0;
 		}
 	});
+	for (const auto& [type, blocks]: memory_types) {
+		std::fprintf(stderr, "[sparse-memory-blocks] type=%u handles=%zu allocations=%" PRIu64
+		                     " dedicated=%" PRIu64 " bytes=%" PRIu64 "\n",
+		             type, blocks.handles.size(), blocks.allocations, blocks.dedicated, blocks.bytes);
+	}
 	return census;
 }
 

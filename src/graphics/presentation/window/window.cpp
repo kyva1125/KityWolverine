@@ -27,6 +27,8 @@
 #include "libs/controller.h"
 #include "loader/systemContent.h"
 
+#include <cinttypes>
+#include <cstdio>
 #include <cstdlib>
 #include <fmt/format.h>
 #include <memory>
@@ -979,6 +981,29 @@ void WindowContext::UpdateIcon() {
 	}
 }
 
+// Use the same guest-frame counter as the title, before title updates are throttled.
+static void RecordGuestFrameTime(uint64_t frame, uint64_t ticks, uint64_t frequency) {
+	static const std::unique_ptr<std::FILE, decltype(&std::fclose)> output([]() -> std::FILE* {
+		const char* path = std::getenv("KYTY_PRESENT_TIMES_FILE");
+		if (path == nullptr || *path == '\0') {
+			return nullptr;
+		}
+		auto* file = std::fopen(path, "wx");
+		if (file == nullptr) {
+			std::perror("KYTY_PRESENT_TIMES_FILE");
+		} else {
+			std::fputs("frame,ticks,frequency\n", file);
+		}
+		return file;
+	}(), &std::fclose);
+	if (output) {
+		std::fprintf(output.get(), "%" PRIu64 ",%" PRIu64 ",%" PRIu64 "\n", frame, ticks, frequency);
+		if (frame % 32u == 0) {
+			std::fflush(output.get());
+		}
+	}
+}
+
 void WindowContext::UpdateTitle(bool new_frame) {
 	static char title[128];
 	static char title_id[12];
@@ -1012,6 +1037,7 @@ void WindowContext::UpdateTitle(bool new_frame) {
 	if (new_frame) {
 		frame_num++;
 		fps_frames++;
+		RecordGuestFrameTime(frame_num, now, frequency);
 	}
 	if (now - fps_start >= frequency) {
 		current_fps = static_cast<double>(fps_frames) * static_cast<double>(frequency) /

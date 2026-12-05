@@ -9,4 +9,5 @@ uvec3 block_extent() {
 	return uvec3(width, BLOCK_BYTES / (width * ELEMENT_BYTES), 1u);
 }
 uint block_offset(uvec3 p) { return standard_offset(p.xy); }
+#define KYTY_PACK_R8
 #include "gpu_tiler_common.inc"

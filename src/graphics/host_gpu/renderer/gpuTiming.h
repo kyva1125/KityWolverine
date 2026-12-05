@@ -29,7 +29,7 @@ inline std::atomic<bool> g_census {false};
 // Between Before and After of a timed guest draw or dispatch on this thread (census only).
 inline thread_local bool t_inside = false;
 int64_t WorkBegin(uint32_t work, uint32_t gap_bit, uint64_t amount, const std::source_location& site,
-                  uint64_t tick, vk::QueryPool& pool);
+                  uint64_t tick, vk::QueryPool& pool, uint64_t variant = 0);
 void BeforeSlow(RenderContext& context, CommandBuffer& buffer);
 void AfterSlow(RenderContext& context, CommandBuffer& buffer, uint64_t key, uint32_t kind);
 } // namespace Detail

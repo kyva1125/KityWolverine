@@ -1,4 +1,5 @@
 #include "graphics/host_gpu/renderer/image/tiler.h"
+#include "graphics/host_gpu/renderer/syncToggle.h"
 
 #include "common/alignment.h"
 #include "common/assert.h"
@@ -22,11 +23,17 @@
 
 #include <algorithm>
 #include <array>
+#include <atomic>
 #include <bit>
+#include <cstdio>
+#include <cstdlib>
 #include <cstring>
 #include <limits>
 
 namespace Libs::Graphics {
+
+TileManager::TiledBuffer::TiledBuffer(const Buffer& buffer)
+    : handle(buffer.Handle()), allocation(&buffer) {}
 
 TileManager::TileManager(GraphicContext& graphics, CommandScheduler& scheduler,
                          StreamBuffer& stream_buffer)
@@ -235,12 +242,22 @@ vk::Pipeline TileManager::GetPipeline(uint32_t slot) {
 	    {GPU_TILER_RENDER_TARGET_SPV, std::size(GPU_TILER_RENDER_TARGET_SPV)},
 	    {GPU_TILER_DEPTH_SPV, std::size(GPU_TILER_DEPTH_SPV)},
 	}};
-	const uint32_t                                   element_index = slot % BytesPerElementCount;
-	const uint32_t                   direction_index = slot / (FamilyCount * BytesPerElementCount);
-	const uint32_t                   family_index    = (slot / BytesPerElementCount) % FamilyCount;
-	const uint32_t                   values[] {1u << element_index, direction_index};
-	const vk::SpecializationMapEntry entries[] {{0, 0, 4}, {1, 4, 4}};
-	const vk::SpecializationInfo     specialization {2, entries, sizeof(values), values};
+	const bool depth_pairs = slot >= PipelineCount && slot < PackedRenderR8;
+	uint32_t family_slot = slot;
+	if (slot == PackedRenderR8) family_slot = static_cast<uint32_t>(TileBlockFamily::RenderTarget64KB) * BytesPerElementCount;
+	if (slot == PackedStandardR8) family_slot = static_cast<uint32_t>(TileBlockFamily::Standard4KB) * BytesPerElementCount;
+	const uint32_t element_index = depth_pairs ? 1u : family_slot % BytesPerElementCount;
+	const uint32_t direction_index = depth_pairs ? slot - PipelineCount : family_slot / (FamilyCount * BytesPerElementCount);
+	const uint32_t family_index = depth_pairs ? static_cast<uint32_t>(TileBlockFamily::Depth64KB)
+	                                          : (family_slot / BytesPerElementCount) % FamilyCount;
+	static const uint32_t native_subword_stores = [] {
+		const char* value = std::getenv("KYTY_TILER_NATIVE_SUBWORD");
+		return value != nullptr && value[0] == '1' ? 1u : 0u;
+	}();
+	const bool packed = slot >= PipelineCount;
+	const uint32_t values[] {1u << element_index, direction_index, native_subword_stores, packed ? 1u : 0u};
+	const vk::SpecializationMapEntry entries[] {{0, 0, 4}, {1, 4, 4}, {2, 8, 4}, {3, 12, 4}};
+	const vk::SpecializationInfo specialization {packed ? 4u : 3u, entries, sizeof(values), values};
 	const auto module =
 	    CompileSPV({shaders[family_index].code, shaders[family_index].words}, m_graphics.device);
 	vk::PipelineShaderStageCreateInfo stage {};
@@ -261,7 +278,7 @@ vk::Pipeline TileManager::GetPipeline(uint32_t slot) {
 void TileManager::Record(vk::Buffer source, uint64_t source_offset,
                          uint64_t source_capacity, vk::Buffer target, uint64_t target_offset,
                          uint64_t target_capacity, std::span<Dispatch> dispatches,
-                         bool clear_target) {
+                         bool clear_target, const Buffer* tiled_allocation) {
 	const auto&    limits = m_graphics.GetPhysicalDeviceProperties().limits;
 	const uint64_t descriptor_alignment =
 	    std::max<uint64_t>(limits.minStorageBufferOffsetAlignment, 4);
@@ -329,9 +346,104 @@ void TileManager::Record(vk::Buffer source, uint64_t source_offset,
 		}
 		command.pushDescriptorSetKHR(vk::PipelineBindPoint::eCompute, m_pipeline_layout, 0,
 		                             static_cast<uint32_t>(writes.size()), writes.data());
-		command.bindPipeline(vk::PipelineBindPoint::eCompute, GetPipeline(dispatch.pipeline_slot));
-		command.dispatch((dispatch.push.width + 7u) / 8u, (dispatch.push.height + 7u) / 8u,
-		                 dispatch.push.depth);
+		static const bool enable_depth_pairs = [] {
+			const auto* value = std::getenv("KYTY_TILER_DEPTH_PAIRS");
+			return value != nullptr && value[0] == '1';
+		}();
+		constexpr uint32_t per_direction = FamilyCount * BytesPerElementCount;
+		constexpr uint32_t depth_d16 = static_cast<uint32_t>(TileBlockFamily::Depth64KB) * BytesPerElementCount + 1u;
+		const auto& p = dispatch.push;
+		const bool pairs = enable_depth_pairs && dispatch.pipeline_slot % per_direction == depth_d16 &&
+		                   p.depth == 1 && !p.tail && p.width % 256u == 0 && p.height % 128u == 0 &&
+		                   p.width <= limits.maxComputeWorkGroupCount[0] &&
+		                   ((p.src_base | p.dst_base | p.pitch_bytes) & 3u) == 0;
+		const auto enabled = [](const char* setting) {
+			const char* value = std::getenv(setting);
+			return value != nullptr && value[0] == '1';
+		};
+		static const bool enable_render_r8 = enabled("KYTY_TILER_PACKED_R8");
+		static const bool enable_standard_r8 = enabled("KYTY_TILER_PACKED_STANDARD_R8");
+		constexpr uint32_t render_r8 = static_cast<uint32_t>(TileBlockFamily::RenderTarget64KB) * BytesPerElementCount;
+		constexpr uint32_t standard_r8 = static_cast<uint32_t>(TileBlockFamily::Standard4KB) * BytesPerElementCount;
+		static const uint64_t alternate = SyncToggle::PeriodSeconds() != 0 ? SyncToggle::ModeMask() : 0;
+		const bool standard = dispatch.pipeline_slot == standard_r8;
+		bool packed_r8 = false;
+		if ((standard || dispatch.pipeline_slot == render_r8) && !p.tail && p.depth == 1 &&
+		    ((p.width | p.pitch_bytes | p.src_base | p.dst_base) & 3u) == 0) {
+			const auto mode = standard ? SyncToggle::ModePackedStandardR8 : SyncToggle::ModePackedRenderR8;
+			packed_r8 = (standard ? enable_standard_r8 : enable_render_r8) ||
+			            ((alternate & mode) != 0 && SyncToggle::State().load(std::memory_order_relaxed));
+			static const bool count_standard = enabled("KYTY_COUNT_STANDARD_R8");
+			if (count_standard && standard) {
+				struct Counts {
+					uint64_t frame = 0, calls = 0, texels = 0, large = 0;
+					bool packed = false;
+				};
+				static thread_local Counts counts;
+				const auto frame = m_graphics.presented_frames.load(std::memory_order_relaxed);
+				if (frame != counts.frame || counts.packed != packed_r8) {
+					if (counts.calls != 0) {
+						std::fprintf(stderr, "[standard-r8] frame=%llu packed=%u calls=%llu texels=%llu large=%llu\n",
+						             static_cast<unsigned long long>(counts.frame), static_cast<unsigned>(counts.packed),
+						             static_cast<unsigned long long>(counts.calls), static_cast<unsigned long long>(counts.texels),
+						             static_cast<unsigned long long>(counts.large));
+					}
+					counts = {};
+					counts.frame = frame;
+					counts.packed = packed_r8;
+				}
+				counts.calls++;
+				counts.texels += uint64_t {p.width} * p.height;
+				counts.large += p.width == 2048 && p.height == 2048;
+			}
+		}
+		if (packed_r8) {
+			static const bool log = std::getenv("KYTY_LOG_PACKED_R8") != nullptr;
+			static std::atomic_flag reported[2] {};
+			if (log && !reported[standard].test_and_set(std::memory_order_relaxed)) {
+				std::fprintf(stderr, "[packed-%s-r8] detile %ux%u\n", standard ? "standard" : "render", p.width, p.height);
+			}
+		}
+		uint32_t pipeline = dispatch.pipeline_slot;
+		if (pairs) pipeline = PipelineCount + dispatch.pipeline_slot / per_direction;
+		if (packed_r8) pipeline = standard ? PackedStandardR8 : PackedRenderR8;
+		if (pairs) {
+			// Record one representative size per power of two and direction.
+			static std::array<std::atomic<uint64_t>, DirectionCount> seen_sizes {};
+			const auto direction = dispatch.pipeline_slot / per_direction;
+			const auto bit = uint64_t {1} << (std::bit_width(uint64_t {p.width} * p.height) - 1u);
+			if ((seen_sizes[direction].load(std::memory_order_relaxed) & bit) == 0 &&
+			    (seen_sizes[direction].fetch_or(bit, std::memory_order_relaxed) & bit) == 0) {
+				std::fprintf(stderr, "[depth-pairs] %s %ux%u\n", direction ? "tile" : "detile", p.width, p.height);
+			}
+		}
+		command.bindPipeline(vk::PipelineBindPoint::eCompute, GetPipeline(pipeline));
+		uint64_t variant = 0;
+		if (GpuTiming::Detail::g_active.load(std::memory_order_relaxed)) {
+			// Separate real surfaces in the timed window so the slow conversions can be replayed.
+			// Low 7 bits: pipeline slot + 1. Next three 16-bit fields: extent in elements.
+			// Bit 55: scratch is known to be in system memory. Bit 56: mip tail.
+			// Bits 57..58: guest buffer location (unknown, device, system, host import).
+			static_assert(FamilyCount * BytesPerElementCount * 2 < 128);
+			bool system_scratch = false;
+			for (const auto& scratch: m_scratch) {
+				if (scratch && (scratch->Handle() == source || scratch->Handle() == target)) {
+					system_scratch |= scratch->IsSystemAllocation();
+				}
+			}
+			const auto extent = [](uint32_t value) { return uint64_t {std::min(value, 65535u)}; };
+			uint64_t guest_memory = 0;
+			if (tiled_allocation != nullptr) {
+				guest_memory = tiled_allocation->IsShared() ? 3 : (tiled_allocation->IsSystemAllocation() ? 2 : 1);
+			}
+			variant = (dispatch.pipeline_slot + 1u) | (extent(dispatch.push.width) << 7u) |
+			          (extent(dispatch.push.height) << 23u) | (extent(dispatch.push.depth) << 39u) |
+			          (uint64_t {system_scratch} << 55u) | (uint64_t {dispatch.push.tail != 0} << 56u) |
+			          (guest_memory << 57u);
+		}
+		const auto invocation_width = packed_r8 ? p.width / 4u : p.width;
+		command.dispatch(pairs ? p.width : (invocation_width + 7u) / 8u, pairs ? p.height / 128u : (p.height + 7u) / 8u,
+		                 dispatch.push.depth, std::source_location::current(), variant);
 	}
 
 	barriers[1].srcAccessMask = vk::AccessFlagBits::eShaderWrite;
@@ -341,24 +453,24 @@ void TileManager::Record(vk::Buffer source, uint64_t source_offset,
 	                        &barriers[1], 0, nullptr);
 }
 
-TileManager::Result TileManager::Detile(vk::Buffer tiled, uint64_t tiled_offset,
+TileManager::Result TileManager::Detile(TiledBuffer tiled, uint64_t tiled_offset,
                                         uint64_t tiled_capacity, uint64_t linear_capacity,
                                         std::span<const GpuTileInfo> infos,
-                                        ColorTransform transform) {
+                                        ColorTransform transform, DetilePadding padding) {
 	const auto&    limits = m_graphics.GetPhysicalDeviceProperties().limits;
 	const uint64_t descriptor_alignment =
 	    std::max<uint64_t>(limits.minStorageBufferOffsetAlignment, 4);
 	const uint64_t        source_base = tiled_offset & (descriptor_alignment - 1);
 	std::vector<Dispatch> dispatches;
 	Prepare(false, tiled_capacity, linear_capacity, infos, source_base, 0, dispatches, transform);
-	auto scratch = GetScratchBuffer(linear_capacity, tiled);
-	Record(tiled, tiled_offset, tiled_capacity, scratch.buffer, 0, scratch.size, dispatches,
-	       true);
+	auto scratch = GetScratchBuffer(linear_capacity, tiled.handle);
+	Record(tiled.handle, tiled_offset, tiled_capacity, scratch.buffer, 0, scratch.size, dispatches,
+	       padding == DetilePadding::Zero, tiled.allocation);
 	return {scratch.buffer, 0, linear_capacity};
 }
 
 void TileManager::Tile(vk::Buffer linear, uint64_t linear_offset, uint64_t linear_capacity,
-                       vk::Buffer tiled, uint64_t tiled_offset, uint64_t tiled_capacity,
+                       TiledBuffer tiled, uint64_t tiled_offset, uint64_t tiled_capacity,
                        std::span<const GpuTileInfo> infos) {
 	const auto&    limits = m_graphics.GetPhysicalDeviceProperties().limits;
 	const uint64_t descriptor_alignment =
@@ -367,12 +479,12 @@ void TileManager::Tile(vk::Buffer linear, uint64_t linear_offset, uint64_t linea
 	const uint64_t        target_base = tiled_offset & (descriptor_alignment - 1);
 	std::vector<Dispatch> dispatches;
 	Prepare(true, tiled_capacity, linear_capacity, infos, source_base, target_base, dispatches);
-	Record(linear, linear_offset, linear_capacity, tiled, tiled_offset, tiled_capacity,
-	       dispatches, false);
+	Record(linear, linear_offset, linear_capacity, tiled.handle, tiled_offset, tiled_capacity,
+	       dispatches, false, tiled.allocation);
 }
 
 void TileManager::TileImage(Image& image, std::span<const vk::BufferImageCopy> regions,
-                            vk::Buffer tiled, uint64_t tiled_offset, uint64_t tiled_capacity,
+                            TiledBuffer tiled, uint64_t tiled_offset, uint64_t tiled_capacity,
                             uint64_t linear_capacity, std::span<const GpuTileInfo> infos,
                             ColorTransform transform) {
 	EXIT_IF(regions.empty());
@@ -383,10 +495,10 @@ void TileManager::TileImage(Image& image, std::span<const vk::BufferImageCopy> r
 	std::vector<Dispatch> dispatches;
 	// Reserve stream parameters before recording the image download.
 	Prepare(true, tiled_capacity, linear_capacity, infos, 0, target_base, dispatches, transform);
-	auto linear = GetScratchBuffer(linear_capacity, tiled);
+	auto linear = GetScratchBuffer(linear_capacity, tiled.handle);
 	image.Download(regions, linear.buffer, 0, linear.size);
-	Record(linear.buffer, 0, linear_capacity, tiled, tiled_offset, tiled_capacity,
-	       dispatches, false);
+	Record(linear.buffer, 0, linear_capacity, tiled.handle, tiled_offset, tiled_capacity,
+	       dispatches, false, tiled.allocation);
 }
 
 TileManager::Result TileManager::GetScratchBuffer(uint64_t size, vk::Buffer input) {

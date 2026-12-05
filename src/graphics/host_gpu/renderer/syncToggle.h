@@ -98,7 +98,22 @@ enum Mode : uint64_t {
 	ModeExactRange      = 35184372088832ull,
 	ModeBitmapClean     = 70368744177664ull,
 	ModeRunOverlap      = 140737488355328ull,
-	ModeVariant         = 281474976710656ull
+	ModeVariant         = 281474976710656ull,
+	ModeKeepHostZones   = 1ull << 49,
+	ModeHostBufferAge   = 1ull << 50,
+	ModeEvictionInterval = 1ull << 51,
+	ModeSharedPublishOnce = 1ull << 52,
+	ModeDownloadRangeTick = 1ull << 53,
+	ModeGroupedFaultScan = 1ull << 54,
+	ModeDepthAtlasAge    = 1ull << 55,
+	ModeDetileSkipClear  = 1ull << 56,
+	ModeUploadBarrierBounded = 1ull << 57,
+	ModeParallelUpload       = 1ull << 58,
+	ModeKeepPublishedLarge   = 1ull << 59,
+	ModeTextureRefaultGrace = 1ull << 60,
+	ModeOverlapView = 1ull << 61,
+	ModePackedRenderR8 = 1ull << 62,
+	ModePackedStandardR8 = 1ull << 63
 };
 
 // KYTY_SYNC_TOGGLE_MODE: one name, or several separated by commas (v304), toggled together.
@@ -124,6 +139,21 @@ inline uint64_t ModeMask() {
 			if (name == "dma") return ModeDmaReadback;
 			if (name == "eager") return ModeEagerReadback;
 			if (name == "dmainflight") return ModeDmaInflight;
+			if (name == "keephostzones") return ModeKeepHostZones;
+			if (name == "hostbufferage") return ModeHostBufferAge;
+			if (name == "evictioninterval") return ModeEvictionInterval;
+			if (name == "sharedpublishonce") return ModeSharedPublishOnce;
+			if (name == "downloadrangetick") return ModeDownloadRangeTick;
+			if (name == "groupedfaultscan") return ModeGroupedFaultScan;
+			if (name == "depthatlasage") return ModeDepthAtlasAge;
+			if (name == "detileskipclear") return ModeDetileSkipClear;
+			if (name == "uploadbarrierbounded") return ModeUploadBarrierBounded;
+			if (name == "parallelupload") return ModeParallelUpload;
+			if (name == "keeppublishedlarge") return ModeKeepPublishedLarge;
+			if (name == "texturerefaultgrace") return ModeTextureRefaultGrace;
+			if (name == "overlapview") return ModeOverlapView;
+			if (name == "packedrenderr8") return ModePackedRenderR8;
+			if (name == "packedstandardr8") return ModePackedStandardR8;
 			if (name == "narrowcopy") return ModeNarrowCopy;
 			if (name == "protectcoalesce") return ModeProtectCoalesce;
 			if (name == "protectlazyrelease") return ModeProtectLazyRelease;
@@ -223,21 +253,48 @@ inline void AtFlip(uint64_t flip) {
 	if (period == 0) {
 		return;
 	}
-	static const auto start   = std::chrono::steady_clock::now();
-	const auto        seconds = std::chrono::duration_cast<std::chrono::seconds>(
-	                         std::chrono::steady_clock::now() - start)
-	                         .count();
-	const bool on = ((static_cast<uint64_t>(seconds) / period) % 2u) == 1u;
+	const auto now = std::chrono::steady_clock::now();
+	static auto start = now;
+	// An external scene observer may arm the first control window once gameplay is visible.
+	static const char* marker = std::getenv("KYTY_SYNC_TOGGLE_TRIGGER_FILE");
+	static bool armed = marker == nullptr || *marker == '\0';
+	bool just_armed = false;
+	if (!armed) {
+		static std::chrono::steady_clock::time_point next_check {};
+		if (now < next_check) {
+			return;
+		}
+		next_check = now + std::chrono::milliseconds(250);
+		auto* file = std::fopen(marker, "rb");
+		if (file == nullptr) {
+			return;
+		}
+		std::fclose(file);
+		armed = true;
+		start = now;
+		just_armed = true;
+	}
+	const auto seconds = std::chrono::duration_cast<std::chrono::seconds>(now - start).count();
+	const auto window = static_cast<uint64_t>(seconds) / period;
+	static const bool balanced = [] {
+		const char* order = std::getenv("KYTY_SYNC_TOGGLE_ORDER");
+		return order != nullptr && std::string_view(order) == "abba";
+	}();
+	// OFF, ON, ON, OFF balances the order of the two comparisons in each block.
+	const bool on = balanced ? (window % 4u == 1u || window % 4u == 2u) : (window % 2u == 1u);
 	const bool was_on = State().load(std::memory_order_relaxed);
 	if (was_on && !on && (ModeMask() & (ModeProtectHelper | ModeProtectDefer)) != 0 &&
 	    !ProtectHelperAlwaysEnabled()) {
 		// Drain before the helper mode becomes observably off: later Protect calls are synchronous.
 		DrainProtectionHelperBeforeToggleOff();
 	}
-	if (State().exchange(on, std::memory_order_relaxed) != on) {
+	const bool changed = State().exchange(on, std::memory_order_relaxed) != on;
+	static uint64_t last_window = UINT64_MAX;
+	if (just_armed || changed || (balanced && last_window != window)) {
 		std::fprintf(stderr, "[sync-toggle] flip=%llu %s\n", static_cast<unsigned long long>(flip),
 		             on ? "on" : "off");
 	}
+	last_window = window;
 }
 
 inline bool LabelsAtCompletion() {
@@ -568,6 +625,34 @@ inline bool EagerReadbackWindow() {
 inline bool DmaInflightWindow() {
 	return PeriodSeconds() != 0 && (ModeMask() & ModeDmaInflight) != 0 &&
 	       State().load(std::memory_order_relaxed);
+}
+
+inline bool KeepHostZonesWindow() {
+	return PeriodSeconds() != 0 && (ModeMask() & ModeKeepHostZones) != 0 &&
+	       State().load(std::memory_order_relaxed);
+}
+
+inline bool HostBufferAgeWindow() {
+	return PeriodSeconds() != 0 && (ModeMask() & ModeHostBufferAge) != 0 &&
+	       State().load(std::memory_order_relaxed);
+}
+
+inline bool EvictionIntervalWindow() {
+	return PeriodSeconds() != 0 && (ModeMask() & ModeEvictionInterval) != 0 &&
+	       State().load(std::memory_order_relaxed);
+}
+
+inline bool SharedPublishOnceWindow() {
+	return PeriodSeconds() != 0 && (ModeMask() & ModeSharedPublishOnce) != 0 &&
+	       State().load(std::memory_order_relaxed);
+}
+
+inline bool DownloadRangeTickConfigured() {
+	return PeriodSeconds() != 0 && (ModeMask() & ModeDownloadRangeTick) != 0;
+}
+
+inline bool DownloadRangeTickWindow() {
+	return DownloadRangeTickConfigured() && State().load(std::memory_order_relaxed);
 }
 
 // "narrowcopy" (v315): copy-engine readback of the faulting 1 MiB block when the 4 MiB window has

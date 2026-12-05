@@ -11,6 +11,7 @@
 #include <cstdio>
 #include <cstdlib>
 #include <ctime>
+#include <filesystem>
 #include <memory>
 #include <mutex>
 #include "common/profiler.h"
@@ -159,10 +160,27 @@ void Present(uint64_t frame) {
 	if (window.count == 0) {
 		return;
 	}
-	static uint64_t first = window.first;
-	if (first == UINT64_MAX &&
-	    std::chrono::steady_clock::now() - g_process_start >= std::chrono::seconds(window.seconds)) {
-		first = frame;
+	// The benchmark recognizes the tutorial on screen, so its first frame is only
+	// known at runtime. A trigger file arms one capture without another game start.
+	static const char* trigger = std::getenv("KYTY_TIMELINE_TRIGGER_FILE");
+	static const bool use_trigger = trigger != nullptr && *trigger != '\0';
+	static uint64_t first = use_trigger ? UINT64_MAX : window.first;
+	if (first == UINT64_MAX) {
+		const auto now = std::chrono::steady_clock::now();
+		if (use_trigger) {
+			static std::chrono::steady_clock::time_point next_check {};
+			if (now < next_check) {
+				return;
+			}
+			next_check = now + std::chrono::milliseconds(500);
+			std::error_code error;
+			if (!std::filesystem::is_regular_file(trigger, error)) {
+				return;
+			}
+			first = frame;
+		} else if (now - g_process_start >= std::chrono::seconds(window.seconds)) {
+			first = frame;
+		}
 	}
 	const bool active      = first != UINT64_MAX && frame >= first && frame - first < window.count;
 	const bool was_active  = Detail::g_active.load(std::memory_order_relaxed);

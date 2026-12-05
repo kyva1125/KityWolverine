@@ -1,0 +1,31 @@
+# Wolverine en la RTX 4060, 5 de diciembre de 2026
+
+El objetivo es sostener **30 FPS renderizados por el juego desde el comienzo de la campaña hasta los créditos**. Las mediciones se hicieron en Windows con una RTX 4060 de 8 GB, un i5-14600KF y 32 GB de RAM. Los datos del juego siguieron en el HDD y las cachés precalentadas del emulador estaban en NVMe. La generación de fotogramas estuvo apagada.
+
+## Qué se midió
+
+En Back In Action se usó una copia del mismo autoguardado. El juego marcó 640 × 360 internos en Shred. Los recorridos largos incluyen 192 s en ese aviso, 36 s desde el primer ataque, otros 48 s de combate y las transiciones entre estos tramos. Se calcularon las medias con las presentaciones reales y el tiempo transcurrido. La columna de peor segundo cuenta los fotogramas en la ventana móvil menos favorable.
+
+| Recorrido largo | Duración | FPS medios | Peor segundo | Pausa máxima |
+| --- | ---: | ---: | ---: | ---: |
+| Control con la precarga corregida | 307,72 s | 15,07 | 4 | 711,50 ms |
+| Primera pasada sin el reloj diagnóstico por búfer | 307,72 s | 17,28 | 0 | 1127,78 ms |
+| Repetición con el mismo ejecutable | 307,72 s | 15,09 | 6 | 378,76 ms |
+| Diagnóstico final de tirones | 307,72 s | 15,98 | 4 | 810,27 ms |
+
+En el primer ataque las dos pasadas del mismo ejecutable dieron 16,47 y 12,89 FPS. El tramo adicional entre Leap Attack y el aviso de parada llegó a 11,32 FPS de media durante nueve segundos. La campaña completa sigue pendiente de verificación. [Datos por escena](mediciones-4060-2026-12-05.csv)
+
+En la medición final la pausa más larga ocurrió al salir de Shred. De los 810 ms entre imágenes, el emulador contabilizó 800 ms dentro del procesamiento de comandos y 2 ms esperando a la GPU. En la ventana de disco que incluyó esa pausa, el proceso registró cero lecturas y el HDD leyó 0,005 MiB. En otro tirón de 519 ms, la espera de GPU sí sumó 344 ms. El tiempo que se pasó dentro de una función incluye el tiempo en que el hilo pudo estar desprogramado. Falta localizar el coste dentro de esa ruta. Ninguna ventana móvil de un segundo del recorrido final alcanzó 30 FPS.
+
+## Cambios guardados
+
+- Frank inicializa la tabla de recursos antes de arrancar los trabajadores que precalientan los shaders. El informe de tiempos por fotograma permite localizar los tirones. Se conserva la prueba que evita dos consultas de reloj por obtención de búfer cuando las estadísticas están apagadas.
+- La caché experimental de viewport y scissor se activa con `KYTY_VIEWPORT_CACHE=1`. El modo `stats` contó 4 096 000 dibujos desde el arranque y evitó el 81,59 % de las actualizaciones de viewport y el 80,99 % de las de scissor. En el recorrido corto de 123,30 s se midieron 13,40 FPS de media y seis en el peor segundo. La comparación larga con la caché activada y desactivada quedó pendiente.
+- La revalidación del código de funciones de shaders se guarda aparte en la rama `prueba/validacion-funciones-shader`. Las pruebas de la caché de expansión pasaron. La ejecución más amplia todavía encontró fallos en tres comprobaciones de render.
+- El primer arranque limpio de campaña llegó a la selección del lector de pantalla. El controlador privado ya reconoce la opción de conservarlo activo. La comprobación con imágenes archivadas pasó. Falta medir la primera escena de juego desde esa ranura vacía.
+
+## Herramientas
+
+Desde la raíz del repositorio, `python tools/benchmark.py frametimes --help` muestra cómo analizar una traza. `python tools/lab-4060/verificar_viewport.py --check-mutants` comprueba la caché con un controlador simulado y requiere un compilador g++ compatible con C++20 y las cabeceras Vulkan del submódulo. Los scripts de medición y control están en [tools/lab-4060](../tools/lab-4060).
+
+Para recuperar el controlador en el laboratorio existente, se copian sus fuentes a `KytyPS5-Frank-v0.5/estabilidad-5-20261205/` junto a los ensayos anteriores, y se define `KYTY_LAB_CACHE_ROOT` con la carpeta local de cachés del NVMe. El controlador de Windows utiliza Python, pywin32, psutil, NumPy y Pillow. Para reconocer las escenas necesita las capturas de referencia privadas, el autoguardado de prueba y la instalación local del juego. El análisis de una traza existente se puede ejecutar por separado con `python tools/lab-4060/pausa_fotograma.py --help`.

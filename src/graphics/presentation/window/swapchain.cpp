@@ -54,6 +54,13 @@ struct Presenter::Frame {
 	uint64_t      guest_flip   = 0;
 	// Frame generation's newest prepared frame when this flip was made (0: none, no motion).
 	uint64_t      fg_frame     = 0;
+	// Record the surface actually copied, including a diagnostic selection that fell back.
+	struct {
+		const char*  kind    = "blank";
+		uint64_t     address = 0;
+		vk::Extent3D extent  = {};
+		vk::Format   format  = vk::Format::eUndefined;
+	} dump_source;
 
 	void Configure(GraphicContext& graphics, vk::Extent2D extent, vk::Format format);
 	void Transit(vk::CommandBuffer command, vk::ImageLayout layout, vk::AccessFlags2 access);
@@ -406,7 +413,10 @@ public:
 		}
 		m_seconds = static_cast<uint32_t>(elapsed);
 		m_next    = static_cast<uint32_t>(elapsed / m_interval) + 1u;
-		return true;
+		// A benchmark can move the output folder aside during timed intervals. Skip the
+		// synchronous GPU readback too when there is nowhere to save its pixels.
+		std::error_code error;
+		return std::filesystem::is_directory(m_folder, error);
 	}
 
 	// The source is in TRANSFER_SRC_OPTIMAL (RecordPresentCommands leaves it there). A blit
@@ -461,7 +471,7 @@ public:
 		                        1, &to_host, 0, nullptr);
 	}
 
-	void Write(uint64_t presented) {
+	void Write(uint64_t presented, const Presenter::Frame& source) {
 		RequireVulkanSuccess(static_cast<vk::Result>(vmaInvalidateAllocation(
 		                         m_graphics.allocator, m_buffer_allocation, 0, VK_WHOLE_SIZE)),
 		                     "invalidate frame dump buffer");
@@ -481,6 +491,14 @@ public:
 		LOGF("Frame dump: %s %s (%ux%u, presented frame %" PRIu64 ")\n",
 		     ok ? "wrote" : "failed to write", path.c_str(), m_extent.width, m_extent.height,
 		     presented);
+		if (ok && PresentRt::Get().enabled) {
+			const auto& src = source.dump_source;
+			std::fprintf(stderr,
+			             "[present-rt-dump] file=%s present=%" PRIu64 " guest_flip=%" PRIu64
+			             " source=%s address=0x%" PRIx64 " extent=%ux%u format=%d\n",
+			             name, presented, source.guest_flip, src.kind, src.address,
+			             src.extent.width, src.extent.height, static_cast<int>(src.format));
+		}
 	}
 
 private:
@@ -1459,6 +1477,16 @@ static bool PresentRtBlittable(vk::Format format) {
 	       name.find("S8") == std::string::npos && format != vk::Format::eUndefined;
 }
 
+// Keep the ordinary display until a diagnostic run has reached the scene of interest.
+static bool PresentRtGateOpen() {
+	static const char* path = std::getenv("KYTY_PRESENT_RT_TRIGGER");
+	if (path == nullptr || *path == '\0') {
+		return true;
+	}
+	std::error_code error;
+	return std::filesystem::is_regular_file(path, error);
+}
+
 Presenter::Presenter(WindowContext& window): m_impl(std::make_unique<Impl>(window)) {}
 
 Presenter::~Presenter() = default;
@@ -1493,19 +1521,24 @@ Presenter::Frame& Presenter::PrepareFrame(CommandBuffer& buffer, const ImageInfo
 	frame->fg_frame   = Fsr3::FrameGen::LatestFrame();
 	if (PresentRt::Get().enabled) {
 		auto&      cache = m_impl->renderer.GetTextureCache();
-		const auto id    = PresentRt::Chosen();
+		const bool show  = PresentRtGateOpen();
+		const auto id    = show ? PresentRt::Chosen() : ImageId {};
 		auto*      other = id ? cache.TryGetImage(id) : nullptr;
 		if (other != nullptr && other->backing.image != nullptr && other->backing.samples == 1) {
 			const auto alias = PresentRtAlias(other->backing.format);
-			if (alias != vk::Format::eUndefined) {
-				frame->BlitAliasFrom(buffer, *other, alias, m_impl->window.graphic_ctx);
-				return *frame;
-			}
-			if (PresentRtBlittable(other->backing.format)) {
-				frame->BlitFrom(buffer, *other);
+			if (alias != vk::Format::eUndefined || PresentRtBlittable(other->backing.format)) {
+				frame->dump_source = {"target", other->info.data.address, other->backing.extent,
+				                      other->backing.format};
+				if (alias != vk::Format::eUndefined) {
+					frame->BlitAliasFrom(buffer, *other, alias, m_impl->window.graphic_ctx);
+				} else {
+					frame->BlitFrom(buffer, *other);
+				}
 				return *frame;
 			}
 		}
+		frame->dump_source = {show ? "display-fallback" : "display", image.info.data.address,
+		                      image.backing.extent, image.backing.format};
 	}
 	frame->CopyFrom(buffer, image);
 	return *frame;
@@ -1519,6 +1552,10 @@ Presenter::Frame& Presenter::PrepareBlankFrame(uint32_t width, uint32_t height, 
 	frame->fg_frame         = 0;
 	Common::LockGuard render_lock(m_impl->renderer.GetMutex());
 	frame->Configure(m_impl->window.graphic_ctx, {width, height}, format);
+	if (PresentRt::Get().enabled) {
+		frame->dump_source = {};
+		frame->guest_flip  = Libs::Graphics::Sync::GuestFlipCount();
+	}
 	vk::ClearColorValue clear {};
 	clear.float32[3] = opaque ? 1.0f : 0.0f;
 	if (producer != nullptr) {
@@ -1636,7 +1673,8 @@ void Presenter::Impl::Present(bool repeat) {
 		}
 		if (dumped) {
 			present_scheduler.Wait(dump_tick);
-			frame_dump->Write(window.graphic_ctx.presented_frames.load(std::memory_order_relaxed));
+			frame_dump->Write(window.graphic_ctx.presented_frames.load(std::memory_order_relaxed),
+			                  *layers[0].frame);
 		}
 		// Frame generation: which prepared frame this present shows (a repeat gets no motion), and
 		// where the game image lies. No HUD-less image: the HUD is interpolated with the scene.

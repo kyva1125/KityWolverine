@@ -47,7 +47,7 @@ private:
 	uint32_t                               m_current_area                  = 0;
 	bool                                   m_initialized                   = false;
 	vk::DescriptorSetLayout                m_fault_process_desc_layout     = nullptr;
-	vk::Pipeline                           m_fault_process_pipeline        = nullptr;
+	std::array<vk::Pipeline, 2>            m_fault_process_pipelines {};
 	vk::PipelineLayout                     m_fault_process_pipeline_layout = nullptr;
 	std::atomic<uint64_t>                  m_unattributed_faults {0};
 };

@@ -1679,6 +1679,16 @@ static void OnRead(const std::string& host_path, uint64_t file_offset, uint64_t 
 	if (!g_init) {
 		Init();
 	}
+	static const bool trace_range_times = [] {
+		const char* value = std::getenv("KYTY_APR_RANGE_TIMES");
+		return value != nullptr && value[0] == '1';
+	}();
+	if (trace_range_times && bytes_read > 0) {
+		const double seconds = std::chrono::duration<double>(
+		    std::chrono::steady_clock::now().time_since_epoch()).count();
+		std::fprintf(stderr, "[apr-range] %.6f %" PRIu64 " %" PRIu64 " %s\n",
+		             seconds, file_offset, bytes_read, host_path.c_str());
+	}
 	if (g_log_paths && g_paths_seen.insert(host_path).second) {
 		std::fprintf(stderr, "[apr-path] %s\n", host_path.c_str());
 	}

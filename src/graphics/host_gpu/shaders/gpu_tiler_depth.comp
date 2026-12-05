@@ -38,4 +38,30 @@ uint block_offset(uvec3 p) {
 	                ((y << 10) & 0x5000u);
 	}
 }
+#define KYTY_DEPTH_PAIR_SHADER
+layout(constant_id = 3) const uint DEPTH_PAIRS = 0u;
+void copy_depth_pair();
 #include "gpu_tiler_common.inc"
+
+uint address_bit(uint address, uint bit) { return (address >> bit) & 1u; }
+
+// Invert the 2-byte Depth64KB permutation above. Each lane owns one aligned
+// tiled dword. Its two halfwords always map to consecutive even/odd linear X.
+void copy_depth_pair() {
+	uint block_x = gl_WorkGroupID.x >> 8u;
+	uint block_y = gl_WorkGroupID.y;
+	uint word = (gl_WorkGroupID.x & 255u) * 64u + gl_LocalInvocationIndex;
+	uint a = (word << 2u) ^ block_offset(uvec3(0u, 0u, params.surface_z));
+	uint x = (address_bit(a, 3u) << 1u) | (address_bit(a, 5u) << 2u) |
+	         (address_bit(a, 7u) << 3u) | ((address_bit(a, 9u) ^ address_bit(a, 12u)) << 4u) |
+	         ((address_bit(a, 11u) ^ address_bit(a, 14u)) << 5u) |
+	         (address_bit(a, 13u) << 6u) | (address_bit(a, 15u) << 7u);
+	uint y = address_bit(a, 2u) | (address_bit(a, 4u) << 1u) | (address_bit(a, 6u) << 2u) |
+	         ((address_bit(a, 7u) ^ address_bit(a, 8u)) << 3u) | (address_bit(a, 12u) << 4u) |
+	         ((address_bit(a, 10u) ^ address_bit(a, 13u)) << 5u) | (address_bit(a, 14u) << 6u);
+	uint linear = (block_y * 128u + y) * params.pitch_bytes + (block_x * 256u + x) * 2u;
+	uint tiled = (block_y * params.blocks_per_row + block_x) * BLOCK_BYTES + (word << 2u);
+	uint src = params.src_base + (TILE != 0u ? linear : tiled);
+	uint dst = params.dst_base + (TILE != 0u ? tiled : linear);
+	output_buffer.data[dst >> 2u] = input_buffer.data[src >> 2u];
+}

@@ -1,5 +1,7 @@
 # KityWolverine
 
+**5 December 2026, RTX 4060 8 GB.** At 640 × 360 internal resolution, two runs with the same executable averaged 17.28 and 15.09 real FPS across the same five-minute input sequence. The campaign target remains 30 FPS with frame generation disabled. [Measurements and saved experiments](docs/progreso-4060.md)
+
 Marvel’s Wolverine reaches the save menu and responds to combat input on our RTX 4060 8 GB test PC. In the “Shred” tutorial it averaged **2.66 FPS at 1080p**. Horizontal dark bands remain visible across the scene. The first target is to improve the time per game frame while preserving the menu, controls and image. **30 FPS is a target.**
 
 Proyecto abierto a colaboraciones en español o inglés. Si tienes una GPU de 8 GB, puedes ayudar repitiendo una de las escenas y compartiendo los fotogramas y el tiempo medidos.
@@ -34,6 +36,14 @@ Use your own local dump of **PPSA03671 01.001.005** and a complete KytyPS5-Frank
 ```
 
 The launcher checks the game version, runs from the runtime directory so Kyty finds its existing saves and caches, and uses the 1080p output patch. Add `-Profile 720p` to compare. Both profiles advertise 1080p to the emulated TV and keep the same dynamic resolution table. Shader preparation and the transition after the logos can take several minutes. In our control run, the title and save menu appeared after a black interval.
+
+For repeated tests with an existing disk cache, add `-FastStartup` to load shaders and pipelines as the game asks for them. First visits to a scene can stall while Kyty prepares a missing pipeline. Use the same startup mode for both sides of a comparison and let the scene settle before counting frames.
+
+To try the experimental RTX 4060 profile, pass the path to an emulator built from this fork with `-Rtx4060Build`. The launcher uses your existing runtime directory for saves and caches. It enables the fixed buffer pool, skips clearing scratch memory before image uploads, and loads shaders on demand.
+
+```powershell
+.\tools\Start-Wolverine.ps1 -EmulatorDir 'C:\Emulators\Kyty' -GameDir 'D:\Games\Wolverine' -Rtx4060Build '.\_Build\local-rel\kyty_emulator.exe'
+```
 
 To measure a stable scene, leave the character at the same prompt with frame generation off. The capture command samples the game-frame counter in the window title twice and writes a CSV for one timed interval. Pick a fresh output filename for each run. Keep captures containing a death, loading screen or pause identified separately.
 

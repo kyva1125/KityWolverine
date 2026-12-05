@@ -1,7 +1,18 @@
+#extension GL_EXT_shader_8bit_storage : require
+#extension GL_EXT_shader_16bit_storage : require
+
 layout(local_size_x = 8, local_size_y = 8) in;
+layout(constant_id = 2) const uint NATIVE_SUBWORD_STORES = 0u;
+#ifdef KYTY_PACK_R8
+layout(constant_id = 3) const uint PACK_R8 = 0u;
+#endif
 
 layout(set = 0, binding = 0, std430) readonly buffer Input { uint data[]; } input_buffer;
 layout(set = 0, binding = 1, std430) buffer Output { uint data[]; } output_buffer;
+// All three views refer to the same descriptor. Each pipeline specializes the
+// element size and uses only the view that matches its destination access.
+layout(set = 0, binding = 1, std430) writeonly buffer OutputBytes { uint8_t data[]; } output_bytes;
+layout(set = 0, binding = 1, std430) writeonly buffer OutputHalves { uint16_t data[]; } output_halves;
 
 layout(set = 0, binding = 2, std140) uniform Push {
 	uint src_base;
@@ -36,6 +47,16 @@ void copy_element(uint src, uint dst) {
 	} else {
 		uint mask = ELEMENT_BYTES == 1 ? 0xffu : 0xffffu;
 		uint value = (input_buffer.data[src >> 2] >> ((src & 3u) * 8u)) & mask;
+		if (NATIVE_SUBWORD_STORES != 0u) {
+			if (ELEMENT_BYTES == 1u) {
+				output_bytes.data[dst] = uint8_t(value);
+				return;
+			}
+			if ((dst & 1u) == 0u) {
+				output_halves.data[dst >> 1] = uint16_t(value);
+				return;
+			}
+		}
 		uint shift = (dst & 3u) * 8u;
 		atomicAnd(output_buffer.data[dst >> 2], ~(mask << shift));
 		atomicOr(output_buffer.data[dst >> 2], value << shift);
@@ -43,7 +64,16 @@ void copy_element(uint src, uint dst) {
 }
 
 void main() {
+#ifdef KYTY_DEPTH_PAIR_SHADER
+	if (DEPTH_PAIRS != 0u) {
+		copy_depth_pair();
+		return;
+	}
+#endif
 	uvec3 p = gl_GlobalInvocationID;
+#ifdef KYTY_PACK_R8
+	if (PACK_R8 != 0u) p.x *= 4u;
+#endif
 	if (p.x >= params.width || p.y >= params.height || p.z >= params.depth) {
 		return;
 	}
@@ -63,6 +93,14 @@ void main() {
 	             block_offset(uvec3(swizzle.xy, swizzle.z + params.surface_z));
 	uint linear = p.z * params.slice_bytes + p.y * params.pitch_bytes +
 	              p.x * ELEMENT_BYTES;
+#ifdef KYTY_PACK_R8
+	// Standard4KB and RenderTarget64KB R8 preserve the two low X bits. Four
+	// aligned consecutive texels therefore form one word on both sides.
+	if (PACK_R8 != 0u) {
+		output_buffer.data[(params.dst_base + linear) >> 2u] = input_buffer.data[(params.src_base + tiled) >> 2u];
+		return;
+	}
+#endif
 	if (TILE == 0) {
 		copy_element(params.src_base + tiled, params.dst_base + linear);
 	} else {

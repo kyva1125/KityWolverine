@@ -299,7 +299,11 @@ uint64_t PrepareVideoOutFlip(CommandBuffer& buffer, int handle, int index, int f
 	NoteTimestampFlip();
 	PresentRt::Flip();
 	RtDrawLog::Flip();
-	SyncToggle::AtFlip(GuestFlipCount());
+	const auto guest_flip = GuestFlipCount();
+	SyncToggle::AtFlip(guest_flip);
+	if (Timeline::Active()) {
+		Timeline::Mark("flip-mode", guest_flip, SyncToggle::State().load(std::memory_order_relaxed));
+	}
 	// v445o: the cuts that keep a per-flip state (KYTY_TIMERS_CUT, KYTY_SYNC_STATS_LOCAL).
 	CpuCost::Detail::g_phase_off.store(SyncToggle::TimersCut() && !CpuCost::Enabled(),
 	                                   std::memory_order_relaxed);

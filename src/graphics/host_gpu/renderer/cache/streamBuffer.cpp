@@ -688,7 +688,26 @@ Buffer::Buffer(GraphicContext& graphics, CommandScheduler& scheduler, MemoryUsag
             &native_buffer, &m_allocation, &allocation_result));
 	};
 	vk::Result result = vk::Result::eErrorOutOfDeviceMemory;
-	if (usage == MemoryUsage::DeviceLocal) {
+	const bool large_guest_buffer = usage == MemoryUsage::DeviceLocal && cpu_address != 0 && size >= (UINT64_C(2) << 30u);
+	static const bool prefer_system_for_large = [] {
+		const char* value = std::getenv("KYTY_LARGE_BUFFER_SYSTEM");
+		return value != nullptr && std::strcmp(value, "1") == 0;
+	}();
+	if (large_guest_buffer && prefer_system_for_large) {
+		const auto& memory = graphics.physical_device_memory_properties;
+		auto system = allocation_info;
+		system.usage = VMA_MEMORY_USAGE_AUTO_PREFER_HOST;
+		for (uint32_t i = 0; i < memory.memoryTypeCount; ++i) {
+			const auto heap = memory.memoryTypes[i].heapIndex;
+			if (!(memory.memoryHeaps[heap].flags & vk::MemoryHeapFlagBits::eDeviceLocal)) {
+				system.memoryTypeBits |= UINT32_C(1) << i;
+			}
+		}
+		if (system.memoryTypeBits != 0) {
+			result = create(system);
+		}
+	}
+	if (result != vk::Result::eSuccess && usage == MemoryUsage::DeviceLocal) {
 		// KYTY_BUFFER_POOL_MB (vma.cpp): placed in a never-released pool instead of its own memory.
 		if (const auto pool = BufferPoolFor(graphics.allocator,
 		                                    *static_cast<const VkBufferCreateInfo*>(buffer_info),
@@ -743,6 +762,14 @@ Buffer::Buffer(GraphicContext& graphics, CommandScheduler& scheduler, MemoryUsag
 		     size >> 20u, vk::to_string(result).c_str());
 	}
 
+	if (large_guest_buffer) {
+		const auto& memory = graphics.physical_device_memory_properties;
+		const auto heap = memory.memoryTypes[allocation_result.memoryType].heapIndex;
+		std::fprintf(stderr, "[large-buffer-placement] addr=0x%" PRIx64 " bytes=%" PRIu64
+		                     " prefer_system=%u type=%u heap=%u local=%u\n",
+		             cpu_address, size, static_cast<unsigned>(prefer_system_for_large), allocation_result.memoryType,
+		             heap, static_cast<unsigned>(bool(memory.memoryHeaps[heap].flags & vk::MemoryHeapFlagBits::eDeviceLocal)));
+	}
 	m_buffer = native_buffer;
 	StaleHooksNoteBuffer(native_buffer, size, with_bda ? "VMA, BDA" : "VMA", true);
 	if (with_bda) {
@@ -760,6 +787,7 @@ Buffer::Buffer(GraphicContext& graphics, CommandScheduler& scheduler, MemoryUsag
 
 	VkMemoryPropertyFlags properties = 0;
 	vmaGetAllocationMemoryProperties(graphics.allocator, m_allocation, &properties);
+	m_system_allocation = (properties & VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT) == 0;
 	m_coherent = (properties & VK_MEMORY_PROPERTY_HOST_COHERENT_BIT) != 0;
 	if (allocation_result.pMappedData != nullptr) {
 		m_mapped = {static_cast<uint8_t*>(allocation_result.pMappedData),

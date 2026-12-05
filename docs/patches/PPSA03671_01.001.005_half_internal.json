@@ -1,0 +1,39 @@
+{
+  "name": "Marvel's Wolverine",
+  "id": "PPSA03671",
+  "version": "01.001.005",
+  "process": "eboot.bin",
+  "credits": ["paulohenriquesn"],
+  "mods": [
+    {
+      "name": "Half-size internal dynamic resolution steps",
+      "hint": "Render at half the original width and height at every dynamic step.",
+      "type": "checkbox",
+      "enabled": true,
+      "memory": [
+        {"offset": "09B7E7D0", "off": "000F000070080000", "on": "8007000038040000"},
+        {"offset": "09B7E7E4", "off": "000E0000E0070000", "on": "00070000F0030000"},
+        {"offset": "09B7E7F8", "off": "000D000050070000", "on": "80060000A8030000"},
+        {"offset": "09B7E80C", "off": "000C0000C0060000", "on": "0006000060030000"},
+        {"offset": "09B7E820", "off": "000B000030060000", "on": "8005000018030000"},
+        {"offset": "09B7E834", "off": "000A0000A0050000", "on": "00050000D0020000"},
+        {"offset": "09B7E848", "off": "0009000010050000", "on": "8004000088020000"},
+        {"offset": "09B7E85C", "off": "0008000080040000", "on": "0004000040020000"},
+        {"offset": "09B7E870", "off": "8007000038040000", "on": "C00300001C020000"},
+        {"offset": "09B7E884", "off": "00070000F0030000", "on": "80030000F8010000"},
+        {"offset": "09B7E898", "off": "80060000A8030000", "on": "40030000D4010000"}
+      ]
+    },
+    {
+      "name": "Output at 1920x1080 (was 3840x2160)",
+      "hint": "The output size is fixed in code at 0x3B0D28B (movabs rcx, stored at +0x14 and +0x60) and passed again as the two immediates of the call to 0x3F0B740.",
+      "type": "checkbox",
+      "enabled": true,
+      "memory": [
+        { "offset": "03B0D28D", "on": "8007000038040000", "off": "000F000070080000" },
+        { "offset": "03B0D2C7", "on": "80070000", "off": "000F0000" },
+        { "offset": "03B0D2CD", "on": "38040000", "off": "70080000" }
+      ]
+    }
+  ]
+}

@@ -49,6 +49,7 @@ public:
 	KYTY_CLASS_NO_COPY(Buffer);
 
 	[[nodiscard]] bool IsShared() const noexcept { return m_imported != VK_NULL_HANDLE; }
+	[[nodiscard]] bool IsSystemAllocation() const noexcept { return m_system_allocation; }
 	// Frees the import now (its host memory is about to go away); the GPU must be idle.
 	void ReleaseImport() noexcept;
 
@@ -112,6 +113,7 @@ private:
 	VkDeviceMemory                m_imported   = VK_NULL_HANDLE;
 	uint64_t                      m_size;
 	bool                          m_coherent = false;
+	bool                          m_system_allocation = false;
 	std::span<uint8_t>            m_mapped;
 };
 

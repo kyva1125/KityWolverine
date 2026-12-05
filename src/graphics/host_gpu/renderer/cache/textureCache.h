@@ -5,6 +5,8 @@
 #include "common/abi.h"
 #include "common/common.h"
 #include "common/lruCache.h"
+#include "graphics/host_gpu/renderer/cache/evictionInterval.h"
+#include "graphics/host_gpu/renderer/cache/textureRefaultGrace.h"
 #include "common/slotVector.h"
 #include "graphics/host_gpu/pageManager.h"
 #include "graphics/host_gpu/regionManager.h"
@@ -375,6 +377,9 @@ private:
 	uint64_t                                          m_guest_dropped_freed       = 0;
 	uint64_t                                          m_guest_dropped_freed_bytes = 0;
 	uint64_t         m_critical_gc_memory     = 3ull * 1024 * 1024 * 1024;
+	EvictionInterval m_eviction_interval;
+	TextureRefaultGrace m_refault_grace;
+	bool m_refault_grace_active = false;
 	uint64_t         m_gc_tick                = 0;
 	// Evictions are budgeted per frame, not per collector run: see RunGarbageCollector.
 	uint64_t         m_gc_budget_frame        = 0;
@@ -394,7 +399,8 @@ private:
 	struct PendingEviction {
 		ImageId                            id;
 		uint64_t                           address = 0; // the slot may be reused: checked
-		uint64_t                           frame   = 0; // frame_accessed_last at eviction
+		uint64_t                           last_access_frame = 0; // diagnostics for the old frame check
+		uint64_t                           queued_frame = 0;
 		std::shared_ptr<std::atomic<bool>> landed;
 	};
 	std::vector<PendingEviction> m_pending_evictions;

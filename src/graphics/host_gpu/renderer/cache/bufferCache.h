@@ -4,10 +4,12 @@
 #include "common/abi.h"
 #include "common/common.h"
 #include "common/lruCache.h"
+#include "graphics/host_gpu/renderer/cache/evictionInterval.h"
 #include "common/slotVector.h"
 #include "graphics/host_gpu/memoryTracker.h"
 #include "graphics/host_gpu/rangeSet.h"
 #include "graphics/host_gpu/renderer/cache/bufferCachePages.h"
+#include "graphics/host_gpu/renderer/cache/downloadTickHistory.h"
 #include "graphics/host_gpu/renderer/cache/faultManager.h"
 #include "graphics/host_gpu/renderer/cache/multiLevelPageTable.h"
 #include "graphics/host_gpu/renderer/cache/streamBuffer.h"
@@ -443,10 +445,10 @@ private:
 	void JoinOverlap(BufferId new_id, BufferId overlap_id, bool accumulate_stream_score);
 	[[nodiscard]] BufferId CreateBuffer(uint64_t vaddr, uint64_t size);
 	void                   Register(BufferId id);
-	void                   Unregister(BufferId id);
+	void                   Unregister(BufferId id, const char* reason);
 	template <bool insert>
 	void                     ChangeRegister(BufferId id);
-	void                     DeleteBuffer(BufferId id);
+	void                     DeleteBuffer(BufferId id, const char* reason);
 	[[nodiscard]] bool       SynchronizeBuffer(Buffer& buffer, uint64_t vaddr, uint64_t size,
 	                                           bool is_written, bool is_texel_buffer);
 	void SynchronizeAndMarkWritten(Buffer& buffer,
@@ -623,6 +625,7 @@ private:
 	uint64_t                                           m_bitmap_written_pages = 0;
 	// The tick of the latest asynchronous readback (KYTY_ASYNC_READBACK); GPU thread only.
 	uint64_t                                           m_last_async_download_tick = 0;
+	DownloadTickHistory                                m_download_ticks;
 	std::atomic<uint64_t>                              m_download_publish_tick {0}; // latest download's publication tick
 	// PeekDword: a small host-visible buffer of dword copies, one slot per guest address.
 	struct PeekSlot {
@@ -660,6 +663,8 @@ private:
 	uint64_t m_base_critical_gc_memory    = 0;
 	uint64_t m_applied_trigger_gc_memory  = UINT64_MAX; // as in the texture cache
 	uint64_t m_applied_critical_gc_memory = UINT64_MAX;
+	EvictionInterval m_eviction_interval;
+	BufferId m_retained_published_buffer {};
 	uint64_t m_gc_tick            = 0;
 	// The LRU clock: presented frames, advanced by the collector's own ticks as well so a
 	// stretch without presents still ages its entries.
