@@ -1,4 +1,4 @@
-"""Count guest frames reported by a Kyty window and summarize timed intervals."""
+"""Measure Kyty guest frames from the live counter or a presentation trace."""
 import argparse
 import csv
 import ctypes
@@ -7,6 +7,7 @@ import os
 import re
 import sys
 import time
+from array import array
 from collections import defaultdict
 from ctypes import wintypes
 from pathlib import Path
@@ -93,6 +94,54 @@ def summarize(paths):
         print(f"{scene} | {profile} | {n} intervals | {frames} frames / {duration:.3f} s = {frames/duration:.2f} FPS")
 
 
+def frametimes(path, first_frame=None, last_frame=None):
+    ticks = array("Q")
+    first = last = frequency = None
+    with path.open(encoding="utf-8-sig", newline="") as stream:
+        rows = csv.DictReader(stream)
+        if not {"frame", "ticks", "frequency"}.issubset(rows.fieldnames or []):
+            raise ValueError(f"{path} is missing presentation columns.")
+        for row in rows:
+            frame = int(row["frame"])
+            if first_frame is not None and frame < first_frame:
+                continue
+            if last_frame is not None and frame > last_frame:
+                break
+            tick, rate = int(row["ticks"]), int(row["frequency"])
+            if tick < 0 or rate <= 0 or (last is not None and
+                    (frame != last + 1 or rate != frequency or tick <= ticks[-1])):
+                raise ValueError(f"{path}, line {rows.line_num}: discontinuous presentation trace")
+            if first is None:
+                first, frequency = frame, rate
+            ticks.append(tick)
+            last = frame
+    if (first_frame is not None and first != first_frame) or (last_frame is not None and last != last_frame):
+        raise ValueError("The requested frame range was not recorded.")
+    if len(ticks) < 2 or ticks[-1] - ticks[0] < frequency:
+        raise ValueError("At least one uninterrupted second is required.")
+
+    # In a window (start, start + 1 s] the count can fall only when a frame
+    # leaves on the left. Scan all such starts using the original integer clock.
+    right = 0
+    minimum = len(ticks)
+    for left, start in enumerate(ticks):
+        end = start + frequency
+        if end > ticks[-1]:
+            break
+        while right < len(ticks) and ticks[right] <= end:
+            right += 1
+        minimum = min(minimum, right - left - 1)
+
+    gaps = [ticks[i] - ticks[i - 1] for i in range(1, len(ticks))]
+    worst = first + gaps.index(max(gaps)) + 1
+    gaps.sort()
+    duration = (ticks[-1] - ticks[0]) / frequency
+    return dict(first=first, last=last, seconds=duration, fps=len(gaps) / duration,
+                minimum=minimum, p95_ms=gaps[math.ceil(.95 * len(gaps)) - 1] * 1000 / frequency,
+                p99_ms=gaps[math.ceil(.99 * len(gaps)) - 1] * 1000 / frequency,
+                max_ms=gaps[-1] * 1000 / frequency, worst_frame=worst)
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     commands = parser.add_subparsers(dest="command", required=True)
@@ -104,9 +153,18 @@ def main():
     live.add_argument("--output", required=True, type=Path)
     report = commands.add_parser("summary", help="Aggregate frames and time by scene and profile.")
     report.add_argument("csv", nargs="+", type=Path)
+    trace = commands.add_parser("frametimes", help="Read a KYTY_PRESENT_TIMES_FILE trace, including stalls.")
+    trace.add_argument("csv", type=Path)
+    trace.add_argument("--first-frame", type=int, help="First recorded frame of the scene (inclusive).")
+    trace.add_argument("--last-frame", type=int, help="Last recorded frame of the scene (inclusive).")
     args = parser.parse_args()
     if args.command == "capture":
         capture(args)
+    elif args.command == "frametimes":
+        stats = frametimes(args.csv, args.first_frame, args.last_frame)
+        print("Frames {first}-{last} | {seconds:.2f} s | {fps:.2f} FPS average | "
+              "{minimum} FPS worst rolling second | p95 {p95_ms:.2f} ms | p99 {p99_ms:.2f} ms | "
+              "max {max_ms:.2f} ms ending at frame {worst_frame}".format(**stats))
     else:
         summarize(args.csv)
 
