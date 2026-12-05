@@ -1306,7 +1306,7 @@ void CheckShaderFunctionExpansionCache() {
 
   ShaderRecompiler::Decoder::ShaderFunctionExpander expander;
   const auto check = [&](const char *step, std::array<u32, 3> user_data,
-                         bool expect_calls) {
+                         bool expect_calls, uint64_t code_hash = 0) {
     std::vector<u32> reference;
     std::vector<u32> cached;
     std::string reference_reason;
@@ -1314,7 +1314,7 @@ void CheckShaderFunctionExpansionCache() {
     const bool reference_ok = ShaderRecompiler::Decoder::InlineShaderFunctions(
         code, base, user_data, read, reference, reference_reason, 64);
     const bool cached_ok =
-        expander.Expand(code, base, user_data, read, cached, cached_reason, 64);
+        expander.Expand(code, base, user_data, read, cached, cached_reason, 64, code_hash);
     Require(name, step,
             reference_ok && cached_ok && reference == cached &&
                 reference_reason == cached_reason && (reference.size() > 2) == expect_calls,
@@ -1332,6 +1332,11 @@ void CheckShaderFunctionExpansionCache() {
   Require(name, "patched callee", patched != first,
           "changed callee code reused the old expansion");
   check("target again", {u32(callee_b), 0, 7}, true);
+  // The two words identify this caller exactly even when its callee is rewritten in place.
+  const uint64_t caller_hash = (uint64_t{code.front()} << 32) | code.back();
+  check("hashed caller", {u32(callee_a), 0, 7}, true, caller_hash);
+  store(callee_a, {EncodeVop1(0x01u, 0, InlineU32(5))});
+  check("patched callee with unchanged caller hash", {u32(callee_a), 0, 7}, true, caller_hash);
   std::printf("[host]    %-32s ok\n", name);
 }
 

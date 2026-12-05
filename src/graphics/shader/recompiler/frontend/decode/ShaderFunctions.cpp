@@ -5,7 +5,6 @@
 
 #include <algorithm>
 #include <fmt/format.h>
-#include <chrono>
 #include <cstdio>
 #include <cstdlib>
 #include <array>
@@ -927,9 +926,7 @@ struct ShaderFunctionExpander::Impl {
 		bool                  ok = false;
 		std::string           reason;
 		std::vector<uint32_t> code;
-		// When StillReads last confirmed the callee code.
-		std::chrono::steady_clock::time_point validated;
-		uint64_t                              sites_hash = 0; // SitesHash(sites)
+		uint64_t              sites_hash = 0; // SitesHash(sites)
 	};
 	struct Shader {
 		uint64_t               code_hash = 0;
@@ -1044,26 +1041,14 @@ bool ShaderFunctionExpander::Expand(std::span<const uint32_t> code, uint64_t bas
 	shader.consulted.assign(dependencies.begin(), dependencies.end());
 	shader.consulted_wave  = wave_size;
 	shader.consulted_known = true;
-	// Re-reading every callee to confirm the kept expansion was ~2 us a dispatch for a shader
-	// whose call targets depend on per-dispatch data (title CS c4df2a00067e0666, ~16,000
-	// dispatches a second, all with different user data): once confirmed, the same targets reuse
-	// it for KYTY_EXPAND_REUSE_MS (default 50) before the callees are read again.
-	static const auto reuse = std::chrono::milliseconds([] {
-		const char* value = std::getenv("KYTY_EXPAND_REUSE_MS");
-		return value != nullptr ? std::strtoul(value, nullptr, 10) : 50ul;
-	}());
-	const auto now        = std::chrono::steady_clock::now();
+	// The caller's content hash does not cover guest memory at its call targets.
 	const auto sites_hash = Impl::SitesHash(sites);
 	if (const auto found = shader.by_sites.find(sites_hash); found != shader.by_sites.end()) {
-		auto& expansion = shader.expansions[found->second];
+		const auto& expansion = shader.expansions[found->second];
 		if (expansion.sites_hash == sites_hash && expansion.base == base &&
 		    expansion.wave_size == wave_size &&
 		    expansion.user_data_count == user_data.size() && expansion.sites == sites &&
-		    ((reuse.count() != 0 && now - expansion.validated < reuse) ||
-		     m_impl->StillReads(expansion, read))) {
-			if (now - expansion.validated >= reuse) {
-				expansion.validated = now;
-			}
+		    m_impl->StillReads(expansion, read)) {
 			expanded = expansion.code;
 			reason   = expansion.reason;
 			return expansion.ok;
@@ -1084,7 +1069,6 @@ bool ShaderFunctionExpander::Expand(std::span<const uint32_t> code, uint64_t bas
 	expansion.ok = BuildExpansion(analysis, base, expansion.sites, dependencies, recording,
 	                              wave_size, expansion.code, expansion.reason);
 	MergeReads(expansion.reads);
-	expansion.validated = now;
 	expanded = expansion.code;
 	reason   = expansion.reason;
 	uint32_t slot = 0;
