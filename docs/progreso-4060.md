@@ -14,16 +14,18 @@ También se recompiló la base `62264ab2` y se compararon los mismos diez contro
 
 ### Back In Action en la RTX 4060
 
-La prueba empezó en el mismo autoguardado de Back In Action, con FG apagado. Durante Shred las 190 muestras de resolución interna dieron 640 × 360. En la tabla, el peor segundo es el mínimo sobre todas las ventanas móviles de un segundo. El recorrido incluye las transiciones entre los tres tramos.
+Cada versión empezó en una copia idéntica del autoguardado de Back In Action, con FG apagado. En Shred, ambas capturas muestran a Wolverine frente a los mismos tres enemigos y las 190 muestras de resolución interna de cada ensayo dieron 640 × 360. El peor segundo es el mínimo sobre todas las ventanas móviles de un segundo. El recorrido completo incluye las transiciones entre los tres tramos.
 
-| Frank con #2716 y #2717 | Duración | FPS medios | Peor segundo | Pausa máxima |
-| --- | ---: | ---: | ---: | ---: |
-| Shred | 192 s | 16,97 | 5 | 727,76 ms |
-| Primer ataque | 36 s | 14,39 | 8 | 290,38 ms |
-| Combate siguiente | 48 s | 14,15 | 0 | 1049,93 ms |
-| Recorrido completo | 307,72 s | 16,32 | 0 | 1049,93 ms |
+| Tramo | Duración | FPS de Frank | FPS con #2716 y #2717 | Peor segundo de Frank / con cambios | Pausa máxima de Frank / con cambios |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| Shred | 192 s | 17,29 | 16,97 | 11 / 5 | 377 / 728 ms |
+| Primer ataque | 36 s | 15,31 | 14,39 | 10 / 8 | 236 / 290 ms |
+| Combate siguiente | 48 s | 16,67 | 14,15 | 10 / 0 | 232 / 1050 ms |
+| Recorrido completo | 307,72 s | 16,98 | 16,32 | 10 / 0 | 425 / 1050 ms |
 
-El recorrido presentó 5021 fotogramas. El 95 % de los intervalos duró como máximo 119,15 ms y ninguna ventana móvil de un segundo llegó a 30 FPS. El ejecutable medido tenía el SHA-256 `a1ed545d8bb1d3efcbcbbd3be9377d7dc7724a44f5e03792493e153be023e592`. El control para comparar el efecto de los cambios es la revisión `62264ab2`.
+En ninguna de las dos versiones hubo un segundo móvil con 30 FPS. Se midió primero la versión con cambios y después el control. La precarga de 974 MiB, anterior al arranque, tardó respectivamente 182,21 s y 5,53 s. En los 307,72 s medidos, ambas recibieron las mismas entradas, pero al final del combate el control estaba en un camino sin aviso y la versión con cambios mostraba un enemigo y «Leap Attack». En Shred, el control tuvo mayor media y menos tirones en esta prueba. La diferencia de escena limita la comparación del combate. [Mediciones por versión y tramo](mediciones-4060-2026-12-08.csv)
+
+La compilación de control corresponde a `62264ab2` y tiene SHA-256 `afc99bc18425585448cee1eb96a688f70dd3b6319c53ba4eff4834ee837a0c00`. El ejecutable con ambos cambios tiene SHA-256 `a1ed545d8bb1d3efcbcbbd3be9377d7dc7724a44f5e03792493e153be023e592`.
 
 ## Qué se midió el 5 de diciembre de 2026
 
