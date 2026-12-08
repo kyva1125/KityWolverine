@@ -8,9 +8,22 @@ Cuando crece un array de texturas compatible, Frank copia las capas existentes d
 
 Frank también cuenta los bytes que ocupan las imágenes retiradas de la caché mientras la GPU aún puede utilizarlas. Si esos bytes superan la cuarta parte del umbral de presión de la caché, el emulador espera a la GPU en un límite entre comandos para poder liberar memoria. Una imagen que todavía tenga una referencia sigue contando hasta que se destruye. [Propuesta original #2717](https://github.com/KytyPS5/KytyPS5/pull/2717)
 
-Se compiló el emulador en Release. Las pruebas Vulkan `texture_cache_array_growth` y `texture_cache_retired_image_release` pasaron en la RTX 4060 con `KYTY_RECORD_THREAD=0` y con `KYTY_RECORD_THREAD=1`. Verifican los texels de las capas 7 a 9, los bytes subidos y la vida de las imágenes al dibujar o despachar cómputo indirecto. El efecto sobre los FPS y los tirones de Wolverine queda pendiente de medir.
+Se compiló el emulador en Release. Las pruebas Vulkan `texture_cache_array_growth` y `texture_cache_retired_image_release` pasaron en la RTX 4060 con `KYTY_RECORD_THREAD=0` y con `KYTY_RECORD_THREAD=1`. Verifican los texels de las capas 7 a 9, los bytes subidos y la vida de las imágenes al dibujar o despachar cómputo indirecto.
 
 También se recompiló la base `62264ab2` y se compararon los mismos diez controles. En ambas compilaciones pasaron los kernels de tiling y el solapamiento de mipmaps. Los otros ocho controles reprodujeron los mismos fallos en la caché de funciones de shader, la política de formatos de render target o el cambio de asociación de stencil.
+
+### Back In Action en la RTX 4060
+
+La prueba empezó en el mismo autoguardado de Back In Action, con FG apagado. Durante Shred las 190 muestras de resolución interna dieron 640 × 360. En la tabla, el peor segundo es el mínimo sobre todas las ventanas móviles de un segundo. El recorrido incluye las transiciones entre los tres tramos.
+
+| Frank con #2716 y #2717 | Duración | FPS medios | Peor segundo | Pausa máxima |
+| --- | ---: | ---: | ---: | ---: |
+| Shred | 192 s | 16,97 | 5 | 727,76 ms |
+| Primer ataque | 36 s | 14,39 | 8 | 290,38 ms |
+| Combate siguiente | 48 s | 14,15 | 0 | 1049,93 ms |
+| Recorrido completo | 307,72 s | 16,32 | 0 | 1049,93 ms |
+
+El recorrido presentó 5021 fotogramas. El 95 % de los intervalos duró como máximo 119,15 ms y ninguna ventana móvil de un segundo llegó a 30 FPS. El ejecutable medido tenía el SHA-256 `a1ed545d8bb1d3efcbcbbd3be9377d7dc7724a44f5e03792493e153be023e592`. El control para comparar el efecto de los cambios es la revisión `62264ab2`.
 
 ## Qué se midió el 5 de diciembre de 2026
 

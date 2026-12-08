@@ -67,6 +67,7 @@ if __name__ == '__main__':
     variants.add_argument('--coste-render', action='store_true')
     variants.add_argument('--coste-cpu', action='store_true')
     variants.add_argument('--colas-paralelas', action='store_true')
+    variants.add_argument('--memo-buffers', choices=('off', 'on', 'stats'))
     variants.add_argument('--viewport', choices=('off', 'on', 'stats'))
     variants.add_argument('--tirones-shred', action='store_true')
     variants.add_argument('--inicio-campana', action='store_true')
@@ -116,6 +117,8 @@ if __name__ == '__main__':
             prefix = 'coste-cpu-'
         if options.colas_paralelas:
             prefix = 'colas-paralelas-'
+        if options.memo_buffers:
+            prefix = f'memo-buffers-{options.memo_buffers}-'
         if options.viewport:
             prefix = f'viewport-{options.viewport}-'
         if options.tirones_shred:
@@ -136,6 +139,8 @@ if __name__ == '__main__':
         build = '--build-local' if options.fps or options.diagnostico or options.binario_local or options.viewport else '--build-4060'
         if options.binario_local == 'anterior':
             build = '--build-control-local'
+        elif options.memo_buffers and not options.binario_local:
+            build = '--build-local'
         elif options.binario_local == 'sin-reloj':
             build = '--build-sin-reloj'
         elif options.viewport in ('off', 'on'):
@@ -160,7 +165,8 @@ if __name__ == '__main__':
             command.extend(['KYTY_FLOOR_LOG=1', 'KYTY_APR_RANGE_TIMES=1', 'KYTY_HITCH_MS=300'])
         if options.tirones_shred:
             command.extend(['--medir-paginacion', 'KYTY_FLOOR_LOG=1', 'KYTY_FRAME_TIMES=0',
-                            'KYTY_LONG_FRAME_MS=300', 'KYTY_HITCH_MS=0', 'KYTY_CPU_COST=0'])
+                            'KYTY_LONG_FRAME_MS=300', 'KYTY_HITCH_MS=0', 'KYTY_CPU_COST=0',
+                            'KYTY_PRESENT_THREAD_CPU=1'])
         if options.lecturas_limpias:
             command.append('KYTY_FAST_FINISH_CLEANREAD=1')
         if options.precarga_leap:
@@ -173,6 +179,10 @@ if __name__ == '__main__':
             command.append('--modo-rendimiento')
         if options.colas_paralelas:
             command.append('KYTY_ASYNC_THREAD=1')
+        if options.memo_buffers:
+            command.extend(['KYTY_SYNC_TOGGLE=0', 'KYTY_HOT_PAGES=0',
+                            'KYTY_OBTAIN_MEMO=' + ('0' if options.memo_buffers == 'off' else '1'),
+                            'KYTY_OBTAIN_MEMO_STATS=' + ('1' if options.memo_buffers == 'stats' else '0')])
         if options.viewport:
             command.append('KYTY_VIEWPORT_CACHE=' + {'off': '0', 'on': '1', 'stats': 'stats'}[options.viewport])
             if options.viewport == 'stats':
