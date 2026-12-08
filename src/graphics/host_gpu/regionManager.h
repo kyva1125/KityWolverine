@@ -94,8 +94,9 @@ private:
 static_assert(std::atomic_uint32_t::is_always_lock_free);
 
 // Bumped whenever pages become CPU-dirty anywhere (a write fault, an untrack, an
-// invalidation). A consumer that must see every CPU write, such as the pre-dispatch sync of
-// all buffers for global-memory shaders, can skip its walk while this has not moved.
+// invalidation), or writable hot pages reach their next generation. A consumer such as
+// the pre-dispatch sync of all buffers for global-memory shaders can skip its walk while
+// this has not moved.
 inline std::atomic<uint64_t> g_cpu_dirty_epoch {1};
 
 // Bumped whenever pages stop being GPU-dirty anywhere (a download, a release of pages the GPU
@@ -162,6 +163,9 @@ inline HotPageStats g_hot_stats;
 inline void BumpHotGeneration() {
 	if (HotPagesEnabled()) {
 		g_hot_generation.fetch_add(1, std::memory_order_relaxed);
+		// Hot pages remain writable between uploads. Their next generation may contain new
+		// CPU bytes without a write fault, invalidating cached obtains and synchronizations.
+		g_cpu_dirty_epoch.fetch_add(1, std::memory_order_release);
 	}
 }
 

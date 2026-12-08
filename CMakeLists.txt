@@ -1060,6 +1060,10 @@ if(BUILD_TESTING)
 		COMMAND $<TARGET_FILE:shader_recompiler_compute_tests> --compute-meta-clear-only)
 	add_test(NAME buffer_cache_dirty_gc
 		COMMAND $<TARGET_FILE:shader_recompiler_compute_tests> --buffer-cache-gc-only)
+	add_test(NAME buffer_cache_obtain_memo_hot_page
+		COMMAND $<TARGET_FILE:shader_recompiler_compute_tests> --obtain-memo-hot-page-only)
+	set_tests_properties(buffer_cache_obtain_memo_hot_page PROPERTIES ENVIRONMENT
+		"KYTY_HOT_PAGES=1;KYTY_HOT_PAGE_FAULTS=2;KYTY_OBTAIN_MEMO=1;KYTY_SYNC_SKIP=1;KYTY_SYNC_TOGGLE=0;KYTY_OBTAIN_MEMO_STATS=1;KYTY_UPLOAD_WORKER=0;KYTY_UPLOAD_READS_ON_RECORD_THREAD=0")
 	add_test(NAME color_render_target_1d
 		COMMAND $<TARGET_FILE:shader_recompiler_compute_tests> --rt1d-only)
 

@@ -19,6 +19,7 @@
 #include "graphics/host_gpu/memoryTracker.h"
 #include "graphics/host_gpu/pageManager.h"
 #include "graphics/host_gpu/renderer/cache/bufferCache.h"
+#include "graphics/host_gpu/renderer/syncToggle.h"
 #include "graphics/host_gpu/renderer/cache/textureCache.h"
 #include "graphics/host_gpu/renderer/colorRenderTarget.h"
 #include "graphics/host_gpu/renderer/depthRenderTarget.h"
@@ -186,6 +187,21 @@ struct BufferCacheTestAccess {
 
   static bool IsBufferAllocated(const BufferCache &cache, BufferId id) {
     return cache.m_slot_buffers.is_allocated(id);
+  }
+
+  static bool ObtainMemoDistinguishesOwners() {
+    const auto key = [](const BufferCache::ObtainMemoOwner &owner) {
+      return BufferCache::ObtainMemoKey{.owner = owner.id, .vaddr = 0x10000, .size = 0x4000,
+                                        .tick = 1, .cpu = 1, .gpu = 1, .buffers = 1};
+    };
+    std::optional<BufferCache::ObtainMemoOwner> owner(std::in_place);
+    const BufferCache::ObtainMemoOwner other;
+    const auto saved = key(*owner);
+    if (saved != key(*owner) || saved == key(other)) {
+      return false;
+    }
+    owner.emplace(); // A new cache lifetime in the same storage.
+    return saved != key(*owner);
   }
 };
 
@@ -4189,6 +4205,65 @@ public:
     Require(name, "release", LibKernel::Memory::KernelReleaseDirectMemory(allocation, size) == 0,
             "guest allocation release failed");
     std::printf("[host]    %-32s ok\n", name);
+  }
+
+  void CheckObtainMemoHotPage() {
+    constexpr const char *name = "ObtainMemoHotPage";
+    constexpr uint64_t base = 0x0000000200710000ull;
+    constexpr uint64_t size = 0x10000;
+    constexpr uint32_t original = 0x12345678u, changed = 0x87654321u;
+    Require(name, "cache lifetime", BufferCacheTestAccess::ObtainMemoDistinguishesOwners(),
+            "different cache lifetimes produced an equivalent lookup key");
+    Require(name, "settings", HotPagesEnabled() && HotPageFaults() == 2 && SyncToggle::ObtainMemo(),
+            "the hot-page fixture requires KYTY_HOT_PAGES=1, KYTY_HOT_PAGE_FAULTS=2 and KYTY_OBTAIN_MEMO=1");
+    EnsureRuntimeContext();
+    RenderContext context(m_runtime_context);
+    auto &scheduler = context.GetCommandScheduler();
+    HW::Context registers{};
+    HW::UserConfig user_config{};
+    HW::Shader shaders{};
+    scheduler.Begin(registers, user_config, shaders);
+    context.InitializeGpu(nullptr);
+    int64_t allocation = -1;
+    Require(name, "allocate", LibKernel::Memory::KernelAllocateDirectMemory(
+                0, LibKernel::Memory::KernelGetDirectMemorySize(), size, size, 0, &allocation) == 0,
+            "guest allocation failed");
+    void *mapped = reinterpret_cast<void *>(base);
+    Require(name, "map", LibKernel::Memory::KernelMapDirectMemory(
+                &mapped, size, 0x3, 0x10, allocation, size) == 0 && mapped == reinterpret_cast<void *>(base),
+            "guest mapping failed");
+    auto &cache = context.GetBufferCache();
+    context.MapMemory(base, size);
+    const auto obtain = [&] { return cache.ObtainBuffer(base, size, false, false); };
+    auto *word = static_cast<volatile uint32_t *>(mapped);
+    *word = original;
+    auto binding = obtain(); // Larger than a cache page: this binds a real, non-stream buffer.
+    const auto promoted = g_hot_stats.promoted.load();
+    for (uint32_t fault = 0; fault < HotPageFaults(); ++fault) {
+      cache.InvalidateMemory(base, sizeof(uint32_t)); // Same notification as a CPU write fault.
+      *word = original;
+      binding = obtain();
+    }
+    Require(name, "page promoted", g_hot_stats.promoted.load() > promoted && binding.first &&
+                !binding.first->IsShared() && binding.first != &cache.GetUtilityBuffer(MemoryUsage::Stream) &&
+                ReadNativeWord(name, scheduler, *binding.first, binding.second) == original,
+            "the GPU did not receive the initial hot-page word");
+    const auto tick = scheduler.CurrentTick();
+    binding = obtain();
+    (void)obtain(); // A repeated eligible lookup in this recording, before the generation change.
+    *word = changed; // A hot page stays writable; no fault or explicit invalidation.
+    BumpHotGeneration();
+    const auto refreshed = obtain();
+    Require(name, "updated hot bytes", refreshed == binding && scheduler.CurrentTick() == tick &&
+                ReadNativeWord(name, scheduler, *refreshed.first, refreshed.second) == changed,
+            "a new hot generation reused the old GPU bytes in the same recording");
+    context.UnmapMemory(base, size);
+    scheduler.Finish();
+    context.ShutdownGpu();
+    Require(name, "unmap", LibKernel::Memory::KernelMunmap(base, size) == 0, "guest unmap failed");
+    Require(name, "release", LibKernel::Memory::KernelReleaseDirectMemory(allocation, size) == 0,
+            "guest allocation release failed");
+    std::printf("[gpu]     %-32s ok\n", name);
   }
 
   void CheckBufferCacheDirtyGarbageCollection() {
@@ -41768,6 +41843,11 @@ int main(int argc, char **argv) {
   }
   if (argc == 2 && std::strcmp(argv[1], "--depth-readback-only") == 0) {
     CheckDepthTargetFootprints();
+    return 0;
+  }
+  if (argc == 2 && std::strcmp(argv[1], "--obtain-memo-hot-page-only") == 0) {
+    VulkanHarness vulkan;
+    vulkan.CheckObtainMemoHotPage();
     return 0;
   }
   if (argc == 2 && std::strcmp(argv[1], "--buffer-cache-gc-only") == 0) {

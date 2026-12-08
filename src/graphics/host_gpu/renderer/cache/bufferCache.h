@@ -304,6 +304,18 @@ private:
 	// True when the buffer is shared now and the read may proceed.
 	bool VoteShared(BufferId id);
 	uint64_t m_unregister_epoch = 0; // UnregisterEpoch()
+	// Entries are thread-local, while slot IDs and scheduler ticks belong to one cache lifetime.
+	struct ObtainMemoOwner {
+		ObtainMemoOwner();
+		const uint64_t id;
+	};
+	struct ObtainMemoKey {
+		uint64_t owner = 0, vaddr = 0, size = 0, tick = 0;
+		uint64_t cpu = 0, gpu = 0, buffers = 0, unregister = 0;
+		bool device_address = false;
+		bool operator==(const ObtainMemoKey&) const = default;
+	};
+	ObtainMemoOwner m_obtain_memo_owner;
 	// Replaces the buffer with one over guest memory (the core of VoteShared).
 	bool ShareBuffer(BufferId id, const char* reason);
 	// KYTY_SHARE_WRITTEN=1: buffers uploaded from CPU-dirty pages in consecutive frames.

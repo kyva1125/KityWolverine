@@ -37,6 +37,7 @@
 #include <bit>
 #include <chrono>
 #include <fmt/format.h>
+#include <functional>
 #include <unordered_map>
 #include <atomic>
 #include <cinttypes>
@@ -58,6 +59,10 @@ namespace Libs::Graphics {
 // Bumped when a buffer is registered: SynchronizeBuffer's memo keys on the Buffer object, whose
 // address a new buffer may reuse.
 static std::atomic<uint64_t> g_buffer_epoch {1};
+
+static std::atomic<uint64_t> g_next_obtain_memo_owner {1};
+BufferCache::ObtainMemoOwner::ObtainMemoOwner()
+    : id(g_next_obtain_memo_owner.fetch_add(1, std::memory_order_relaxed)) {}
 
 namespace {
 
@@ -4337,6 +4342,20 @@ bool BufferWriteRefreshesImages() {
 	}();
 	return enabled;
 }
+
+// Cumulative per producer thread. Report the first hit as well as periodic totals so a short
+// validation can distinguish an actual cached return from a repeated but invalidated lookup.
+void NoteObtainMemoLookup(bool hit) {
+	thread_local uint64_t lookups = 0;
+	thread_local uint64_t hits    = 0;
+	++lookups;
+	hits += hit;
+	if (lookups == 1 || (hit && hits == 1) || (lookups & ((1u << 20u) - 1u)) == 0) {
+		const auto thread = std::hash<std::thread::id> {}(std::this_thread::get_id());
+		std::fprintf(stderr, "[obtain-memo-hits] thread=%zu lookups=%" PRIu64 " hits=%" PRIu64 "\n",
+		             thread, lookups, hits);
+	}
+}
 } // namespace
 
 std::pair<Buffer*, uint64_t> BufferCache::ObtainBuffer(uint64_t vaddr, uint64_t size,
@@ -4358,33 +4377,34 @@ std::pair<Buffer*, uint64_t> BufferCache::ObtainBuffer(uint64_t vaddr, uint64_t 
 	// last-use tick are already this recording's (the tick is in the key, so the GC still sees
 	// every recording that uses the buffer). Texel buffers stay out: their sync reads images.
 	struct ObtainMemoEntry {
-		uint64_t vaddr = 0, size = 0, tick = 0, cpu = 0, gpu = 0, buffers = 0, unregister = 0;
-		uint64_t offset = 0;
-		BufferId id {};
-		bool     device_address = false;
-		bool     valid          = false;
+		ObtainMemoKey key;
+		BufferId      id {};
+		uint64_t      offset = 0;
 	};
 	ObtainMemoEntry* memo_slot = nullptr;
-	ObtainMemoEntry  memo_key {};
+	ObtainMemoKey    memo_key;
 	if (!is_written && !is_texel_buffer && SyncToggle::ObtainMemo()) {
 		thread_local std::vector<ObtainMemoEntry> memo(8192);
-		memo_key = {vaddr,
+		memo_key = {m_obtain_memo_owner.id,
+		            vaddr,
 		            size,
 		            m_scheduler.CurrentTick(),
 		            g_cpu_dirty_epoch.load(std::memory_order_acquire),
 		            g_gpu_clean_epoch.load(std::memory_order_acquire),
 		            g_buffer_epoch.load(std::memory_order_acquire),
 		            m_unregister_epoch,
-		            0,
-		            {},
-		            needs_device_address,
-		            true};
+		            needs_device_address};
 		memo_slot = &memo[((vaddr >> 4u) ^ (size * 0x9e3779b97f4a7c15ull)) % memo.size()];
 		const auto& e = *memo_slot;
-		if (e.valid && e.vaddr == vaddr && e.size == size && e.tick == memo_key.tick &&
-		    e.cpu == memo_key.cpu && e.gpu == memo_key.gpu && e.buffers == memo_key.buffers &&
-		    e.unregister == memo_key.unregister && e.device_address == needs_device_address &&
-		    !IsBufferInvalid(e.id)) {
+		const bool hit = e.key == memo_key && !IsBufferInvalid(e.id);
+		static const bool report_hits = [] {
+			const char* value = std::getenv("KYTY_OBTAIN_MEMO_STATS");
+			return value != nullptr && value[0] == '1';
+		}();
+		if (report_hits) {
+			NoteObtainMemoLookup(hit);
+		}
+		if (hit) {
 			return {&m_slot_buffers[e.id], e.offset};
 		}
 	}
@@ -4428,9 +4448,7 @@ std::pair<Buffer*, uint64_t> BufferCache::ObtainBuffer(uint64_t vaddr, uint64_t 
 		(void)SynchronizeBuffer(buffer, vaddr, size, false, is_texel_buffer);
 		if (memo_slot != nullptr) {
 			// Stored under the epochs read before the work: a change during it voids the entry.
-			memo_key.id     = id;
-			memo_key.offset = buffer.Offset(vaddr);
-			*memo_slot      = memo_key;
+			*memo_slot = {memo_key, id, buffer.Offset(vaddr)};
 		}
 	}
 	return {&buffer, buffer.Offset(vaddr)};
