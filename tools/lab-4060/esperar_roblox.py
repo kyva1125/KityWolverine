@@ -169,7 +169,7 @@ if __name__ == '__main__':
         if options.tirones_shred:
             command.extend(['--medir-paginacion', 'KYTY_FLOOR_LOG=1', 'KYTY_FRAME_TIMES=0',
                             'KYTY_LONG_FRAME_MS=300', 'KYTY_HITCH_MS=0', 'KYTY_CPU_COST=0',
-                            'KYTY_PRESENT_THREAD_CPU=1'])
+                            'KYTY_PRESENT_THREAD_CPU=1', 'KYTY_TEXTURE_CHANGE_STATS=1'])
         if options.lecturas_limpias:
             command.append('KYTY_FAST_FINISH_CLEANREAD=1')
         if options.precarga_leap:
