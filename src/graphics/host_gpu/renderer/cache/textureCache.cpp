@@ -1308,6 +1308,77 @@ TextureCache::OverlapResult TextureCache::ResolveOverlap(const ImageInfo& reques
 	return {merged_id};
 }
 
+// A refreshed native image supplies all texels of the old layers, including guest-invisible
+// GPU writes. Only omit those guest bytes if they are exactly the beginning of the new array.
+static std::optional<ImageInfo> NewArrayLayers(const Image& source, const Image& expanded) {
+	const auto& old    = source.info;
+	const auto& info   = expanded.info;
+	const auto  kept   = old.resources.layers;
+	const auto  layers = info.resources.layers;
+	if (kept == 0 || kept >= layers || source.depth_id || source.IsBufferModified() ||
+	    source.IsCpuDirty() || old.IsVolume() || info.IsDepth() || old.HasStencil() ||
+	    info.HasStencil() || old.HasMetadata() || info.HasMetadata() ||
+	    info.metadata.compression != VideoOutCompression::Uncompressed ||
+	    old.metadata.compression != VideoOutCompression::Uncompressed || info.samples != 1 ||
+	    old.type != info.type || old.guest_format != info.guest_format || !old.IsCompatible(info) ||
+	    old.extent != info.extent || old.pitch != info.pitch || old.tile_mode != info.tile_mode ||
+	    old.resources.levels != info.resources.levels || info.resources.levels == 0 ||
+	    info.resources.levels > info.mip_layout.size() ||
+	    source.backing.format != expanded.backing.format || source.backing.layers != kept ||
+	    expanded.backing.layers != layers || source.backing.mip_levels != info.resources.levels ||
+	    expanded.backing.mip_levels != info.resources.levels ||
+	    source.backing.image_type != expanded.backing.image_type ||
+	    source.backing.extent != expanded.backing.extent ||
+	    source.sparse.sparse || expanded.sparse.sparse ||
+	    !info.data.Valid() || old.data.address != info.data.address || info.data.size % layers != 0) {
+		return {};
+	}
+	const uint64_t stride = info.data.size / layers;
+	if (stride == 0 || old.data.size != stride * kept) {
+		return {};
+	}
+
+	// Frank computes the mip tail and swizzle from the format, dimensions and tile mode.
+	// Their canonical slice stride must agree with both guest allocations.
+	if (info.IsTiled()) {
+		TileSurfaceLayout surface {};
+		if (!TileGetTiledTextureLayout({info.guest_format, info.tile_mode, TileSurfaceDimension::Dim2D,
+		                                info.extent.width, info.extent.height, 1, info.resources.levels,
+		                                layers}, surface) || surface.block_slice_size != stride) {
+			return {};
+		}
+	} else {
+		TileTextureElementLayout element {};
+		if (!TileGetTextureElementLayout(info.guest_format, element)) {
+			return {};
+		}
+		TileSizeAlign slice {};
+		TileGetTextureSize(info.guest_format, info.extent.width, info.extent.height,
+		                   info.resources.levels, info.tile_mode, &slice, nullptr, nullptr);
+		if (slice.size != stride) {
+			return {};
+		}
+	}
+
+	auto range = info;
+	range.resources.layers -= kept;
+	range.data = {old.data.End(), info.data.size - old.data.size};
+	for (uint32_t level = 0; level < info.resources.levels; ++level) {
+		const auto& mip = info.mip_layout[level];
+		if (mip.size == 0 || mip.size % layers != 0) {
+			return {};
+		}
+		const auto size = mip.size / layers;
+		auto prefix = mip;
+		prefix.size = size * kept;
+		if (old.mip_layout[level] != prefix || mip.offset >= stride || size > stride - mip.offset) {
+			return {};
+		}
+		range.mip_layout[level].size = size * range.resources.layers;
+	}
+	return range;
+}
+
 ImageId TextureCache::ExpandImage(const ImageInfo& info, ImageId source_id) {
 	RefreshCopySource(source_id);
 	const auto expanded_id = InsertImage(info);
@@ -1315,7 +1386,12 @@ ImageId TextureCache::ExpandImage(const ImageInfo& info, ImageId source_id) {
 	if (source.binding.is_bound || source.binding.is_target) {
 		source.binding.needs_rebind = true;
 	}
-	InitializeImage(expanded_id);
+	const auto& expanded = m_slot_images[expanded_id];
+	if (auto range = NewArrayLayers(source, expanded)) {
+		InitializeImage(expanded_id, *range, source.info.resources.layers);
+	} else {
+		InitializeImage(expanded_id, expanded.info);
+	}
 	const int32_t mip = source.info.MipOf(info);
 	const int32_t layer = source.info.SliceOf(info, mip);
 	if (layer >= 0) {
@@ -1351,9 +1427,9 @@ struct TextureCache::ImageDownload {
 };
 
 TextureCache::TextureTransfer
-TextureCache::BuildTextureTransfer(const Image& image, BindingType binding,
-                                    TransferDirection direction) const {
-	const auto& info             = image.info;
+TextureCache::BuildTextureTransfer(const ImageInfo& info, uint32_t backing_samples,
+                                   BindingType binding, TransferDirection direction,
+                                   uint32_t first_layer) const {
 	const bool  upload           = direction == TransferDirection::Upload;
 	const bool  render_target    = binding == BindingType::RenderTarget;
 	const bool  video_out        = binding == BindingType::VideoOut;
@@ -1366,7 +1442,7 @@ TextureCache::BuildTextureTransfer(const Image& image, BindingType binding,
 	if (upload) {
 		if ((render_target || video_out) &&
 		    (info.resources.layers == 0 || info.data.size % info.resources.layers != 0 ||
-		     info.samples != 1 || image.backing.samples != 1)) {
+		     info.samples != 1 || backing_samples != 1)) {
 			EXIT("TextureCache: invalid color-attachment upload\n");
 		}
 		owner = "TextureCache";
@@ -1388,6 +1464,13 @@ TextureCache::BuildTextureTransfer(const Image& image, BindingType binding,
 	                                         info.extent.height, info.resources.levels, layers,
 	                                         info.tile_mode, info.data.size, volume, owner);
 	transfer.regions = TextureBuildImageCopies(transfer.layout);
+	// The buffer starts at the first new slice. Vulkan copies and slice-dependent
+	// swizzles (RenderTarget/Depth64KB) use the absolute layer of the full image.
+	if (first_layer != 0) {
+		for (auto& region: transfer.regions) {
+			region.imageSubresource.baseArrayLayer += first_layer;
+		}
+	}
 	if (info.IsDepth()) {
 		for (auto& region: transfer.regions) {
 			region.imageSubresource.aspectMask = vk::ImageAspectFlagBits::eDepth;
@@ -1419,20 +1502,22 @@ TextureCache::ImageDownload TextureCache::BuildDownload(const Image& image) cons
 	if (info.metadata.compression != VideoOutCompression::Uncompressed) {
 		return transfer;
 	}
-	transfer.texture = BuildTextureTransfer(image, binding, TransferDirection::Download);
+	transfer.texture = BuildTextureTransfer(info, image.backing.samples, binding,
+	                                        TransferDirection::Download);
 	transfer.valid   = transfer.texture.valid;
 	return transfer;
 }
 
 
 
-void TextureCache::UploadImage(Image& image, Buffer& source, uint64_t source_offset) {
-	TraceDepthAtlas("upload", image, image.info.data.address, image.info.data.size, &source, source_offset);
+void TextureCache::UploadImage(Image& image, const ImageInfo& range, uint32_t first_layer,
+                               Buffer& source, uint64_t source_offset) {
+	TraceDepthAtlas("upload", image, range.data.address, range.data.size, &source, source_offset);
 	const CpuCost::Phase cpu_phase_("Texture::Upload");
 	if (Common::FloorStats::Enabled()) {
 		auto& floor = Common::FloorStats::Get();
 		Common::FloorStats::Add(floor.tex_uploads, 1);
-		Common::FloorStats::Add(floor.tex_upload_bytes, image.info.data.size);
+		Common::FloorStats::Add(floor.tex_upload_bytes, range.data.size);
 	}
 	MarkTextureOp(m_scheduler, 11u, image, image.depth_id ? m_slot_images[image.depth_id].info.data.address : 0);
 	auto& destination = image.depth_id ? m_slot_images[image.depth_id] : image;
@@ -1442,7 +1527,7 @@ void TextureCache::UploadImage(Image& image, Buffer& source, uint64_t source_off
 			copy.bufferOffset += linear.offset;
 		}
 		destination.Upload(copies, linear.buffer, linear.offset, linear.size);
-		Timeline::Mark("tex-upload", image.info.data.address, image.info.data.size);
+		Timeline::Mark("tex-upload", range.data.address, range.data.size);
 		if (m_refault_grace_active && image.registered && !image.depth_id && !image.bindless_pinned &&
 		    image.backing.allocation != nullptr &&
 		    m_refault_grace.ConsumeEviction(image.info.data.address, image.info.data.size, LruClock())) {
@@ -1455,8 +1540,9 @@ void TextureCache::UploadImage(Image& image, Buffer& source, uint64_t source_off
 	};
 
 	if (binding != BindingType::DepthTarget) {
-		const auto& info = image.info;
-		auto transfer = BuildTextureTransfer(image, binding, TransferDirection::Upload);
+		const auto& info = range;
+		auto transfer = BuildTextureTransfer(range, image.backing.samples, binding,
+		                                     TransferDirection::Upload, first_layer);
 		if (!transfer.valid) {
 			EXIT("TextureCache: invalid texture upload: binding=%u addr=0x%016" PRIx64
 			     " size=0x%016" PRIx64 " format=%u tile=%u family=%u extent=%ux%ux%u "
@@ -1490,7 +1576,7 @@ void TextureCache::UploadImage(Image& image, Buffer& source, uint64_t source_off
 		info.bytes_per_block = 1;
 		if (info.IsTiled()) info.pitch = TileGetDepthPitch(info.extent.width, 1, 0);
 	}
-	if (info.samples != 1 || destination.backing.samples != 1 ||
+	if (first_layer != 0 || info.samples != 1 || destination.backing.samples != 1 ||
 	    info.resources.layers == 0 || info.data.size % info.resources.layers != 0 ||
 	    Prospero::NumBytesPerElement(info.guest_format) != info.bytes_per_block) {
 		EXIT("TextureCache: invalid depth upload\n");
@@ -1538,7 +1624,7 @@ void TextureCache::UploadImage(Image& image, Buffer& source, uint64_t source_off
 	upload(copies, linear);
 }
 
-void TextureCache::InitializeImage(ImageId id) {
+void TextureCache::InitializeImage(ImageId id, const ImageInfo& range, uint32_t first_layer) {
 	auto& image = m_slot_images[id];
 	if (image.info.data.Empty()) {
 		return;
@@ -1558,20 +1644,20 @@ void TextureCache::InitializeImage(ImageId id) {
 		Buffer*  source        = nullptr;
 		uint64_t source_offset = 0;
 		{
-			// The guest's bytes into the staging ring (a copy of the whole texture on this thread).
+			// Obtain the CPU bytes or the GPU buffer backing these guest slices.
 			const CpuCost::Phase source_phase_("Texture::Source");
 			std::tie(source, source_offset) =
-			    m_buffer_cache.ObtainBufferForImage(image.info.data.address, image.info.data.size);
+			    m_buffer_cache.ObtainBufferForImage(range.data.address, range.data.size);
 		}
 		if (source == nullptr) {
 			EXIT("TextureCache: failed to obtain image upload source\n");
 		}
 		if (TexUploadStatsEnabled()) {
 			// As ObtainBufferForImage chose: guest bytes, or a buffer a shader wrote.
-			GetTexUploadStats().Note(image.info.data.address, image.info.data.size, reinterpret_cast<uintptr_t>(&image),
-			                         m_buffer_cache.IsRegionGpuModified(image.info.data.address, image.info.data.size));
+			GetTexUploadStats().Note(range.data.address, range.data.size, reinterpret_cast<uintptr_t>(&image),
+			                         m_buffer_cache.IsRegionGpuModified(range.data.address, range.data.size));
 		}
-		UploadImage(image, *source, source_offset);
+		UploadImage(image, range, first_layer, *source, source_offset);
 		image.ClearBufferModified();
 	}
 	if (image.IsCpuDirty()) {
@@ -1701,7 +1787,7 @@ void TextureCache::RefreshImage(ImageId id) {
 	if (!cpu_dirty) {
 		return;
 	}
-	InitializeImage(id);
+	InitializeImage(id, image.info);
 }
 
 ImageId TextureCache::AssociateStencil(ImageId depth_id, GuestRange stencil) {
@@ -2503,7 +2589,7 @@ void TextureCache::ClearImage(CommandBuffer& command, ImageId id, vk::Format for
 	const bool full_image = range.aspectMask == aspects && full_subresources;
 	TrackImage(id);
 	if (!full_image && (image.IsBufferModified() || image.IsCpuDirty())) {
-		InitializeImage(id);
+		InitializeImage(id, image.info);
 		if (image.info.samples == 1 && (image.IsBufferModified() || image.IsCpuDirty())) {
 			EXIT("TextureCache: image clear retained guest ownership\n");
 		}

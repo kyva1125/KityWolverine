@@ -277,11 +277,13 @@ private:
 	void                        RefreshImage(ImageId id);
 	void                        MaterializeColorClear(ImageId id, const ImageDesc& desc,
 	                                                uint32_t metadata_base_layer);
-	void                        InitializeImage(ImageId id);
+	void InitializeImage(ImageId id, const ImageInfo& range, uint32_t first_layer = 0);
 	[[nodiscard]] TextureTransfer
-	BuildTextureTransfer(const Image& image, BindingType binding, TransferDirection direction) const;
+	BuildTextureTransfer(const ImageInfo& info, uint32_t backing_samples, BindingType binding,
+	                     TransferDirection direction, uint32_t first_layer = 0) const;
 	[[nodiscard]] ImageDownload BuildDownload(const Image& image) const;
-	void UploadImage(Image& image, Buffer& source, uint64_t source_offset);
+	void UploadImage(Image& image, const ImageInfo& range, uint32_t first_layer,
+	                 Buffer& source, uint64_t source_offset);
 	void DownloadImage(Image& image, Buffer& destination, uint64_t destination_offset,
 	                       uint64_t destination_size, ImageDownload transfer);
 	void DownloadDepth(Image& image, Buffer& destination, uint64_t destination_offset);
