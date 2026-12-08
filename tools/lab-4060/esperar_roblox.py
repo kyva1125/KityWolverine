@@ -69,6 +69,7 @@ if __name__ == '__main__':
     variants.add_argument('--colas-paralelas', action='store_true')
     variants.add_argument('--memo-buffers', choices=('off', 'on', 'stats'))
     variants.add_argument('--replay-indirecto', choices=('off', 'on'))
+    variants.add_argument('--entrenar-pgo', action='store_true')
     variants.add_argument('--viewport', choices=('off', 'on', 'stats'))
     variants.add_argument('--tirones-shred', action='store_true')
     variants.add_argument('--inicio-campana', action='store_true')
@@ -122,6 +123,8 @@ if __name__ == '__main__':
             prefix = f'memo-buffers-{options.memo_buffers}-'
         if options.replay_indirecto:
             prefix = f'replay-indirecto-{options.replay_indirecto}-'
+        if options.entrenar_pgo:
+            prefix = 'entrenamiento-pgo-'
         if options.viewport:
             prefix = f'viewport-{options.viewport}-'
         if options.tirones_shred:
@@ -142,7 +145,7 @@ if __name__ == '__main__':
         build = '--build-local' if options.fps or options.diagnostico or options.binario_local or options.viewport else '--build-4060'
         if options.binario_local == 'anterior':
             build = '--build-control-local'
-        elif (options.memo_buffers or options.replay_indirecto) and not options.binario_local:
+        elif (options.memo_buffers or options.replay_indirecto or options.entrenar_pgo) and not options.binario_local:
             build = '--build-local'
         elif options.binario_local == 'sin-reloj':
             build = '--build-sin-reloj'
@@ -158,6 +161,9 @@ if __name__ == '__main__':
                    'KYTY_PIPELINE_RECIPES=1','KYTY_VMA_BLOCK_MB=64']
         if options.binario_verificado:
             command.extend([f'--ruta-exe={binary}', f'--sha-exe={digest}'])
+        if options.entrenar_pgo:
+            profile = trial/'back-in-action.profraw'
+            command.extend([f'KYTY_PGO_FILE={profile}', 'KYTY_PGO_DUMP_SECONDS=20'])
         if options.inicio_campana:
             command.append('--inicio-campana')
         else:
@@ -224,6 +230,17 @@ if __name__ == '__main__':
         if runner.returncode or not (trial/'seguimiento-fin.png').is_file():
             record(f'La prueba terminó incompleta. Revisar {trial.name}.')
             raise SystemExit(1)
+        if options.entrenar_pgo:
+            if not profile.is_file() or not profile.stat().st_size:
+                record(f'El entrenador no produjo el perfil esperado en {profile}.')
+                raise SystemExit(1)
+            _, fight_end = map(float, (trial/'seguimiento-ventana.txt').read_text().split())
+            last_dump = time.perf_counter() - (time.time() - profile.stat().st_mtime)
+            if last_dump < fight_end - 25:
+                record(f'El último perfil de {trial.name} es anterior al final del combate medido.')
+                raise SystemExit(1)
+            record(f'Entrenamiento completado. Perfil del recorrido en {profile}.')
+            break
         subprocess.run([sys.executable,'-B',str(base/'medir.py'),str(trial)],check=True)
         if options.continuar_canon:
             subprocess.run([sys.executable, '-B', str(base/'resumen_campana.py'), str(trial)], check=True)
