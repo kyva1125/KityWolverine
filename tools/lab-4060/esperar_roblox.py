@@ -68,6 +68,7 @@ if __name__ == '__main__':
     variants.add_argument('--coste-cpu', action='store_true')
     variants.add_argument('--colas-paralelas', action='store_true')
     variants.add_argument('--memo-buffers', choices=('off', 'on', 'stats'))
+    variants.add_argument('--replay-indirecto', choices=('off', 'on'))
     variants.add_argument('--viewport', choices=('off', 'on', 'stats'))
     variants.add_argument('--tirones-shred', action='store_true')
     variants.add_argument('--inicio-campana', action='store_true')
@@ -119,6 +120,8 @@ if __name__ == '__main__':
             prefix = 'colas-paralelas-'
         if options.memo_buffers:
             prefix = f'memo-buffers-{options.memo_buffers}-'
+        if options.replay_indirecto:
+            prefix = f'replay-indirecto-{options.replay_indirecto}-'
         if options.viewport:
             prefix = f'viewport-{options.viewport}-'
         if options.tirones_shred:
@@ -139,7 +142,7 @@ if __name__ == '__main__':
         build = '--build-local' if options.fps or options.diagnostico or options.binario_local or options.viewport else '--build-4060'
         if options.binario_local == 'anterior':
             build = '--build-control-local'
-        elif options.memo_buffers and not options.binario_local:
+        elif (options.memo_buffers or options.replay_indirecto) and not options.binario_local:
             build = '--build-local'
         elif options.binario_local == 'sin-reloj':
             build = '--build-sin-reloj'
@@ -179,6 +182,9 @@ if __name__ == '__main__':
             command.append('--modo-rendimiento')
         if options.colas_paralelas:
             command.append('KYTY_ASYNC_THREAD=1')
+        if options.replay_indirecto:
+            command.extend(['KYTY_DRAW_PIPE=0', 'KYTY_ASYNC_THREAD=0',
+                            'KYTY_INDIRECT_REPLAY=' + ('1' if options.replay_indirecto == 'on' else '0')])
         if options.memo_buffers:
             command.extend(['KYTY_SYNC_TOGGLE=0', 'KYTY_HOT_PAGES=0',
                             'KYTY_OBTAIN_MEMO=' + ('0' if options.memo_buffers == 'off' else '1'),
