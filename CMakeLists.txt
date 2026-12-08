@@ -1041,6 +1041,11 @@ if(BUILD_TESTING)
 	add_test(NAME gpu_tiler
 		COMMAND $<TARGET_FILE:shader_recompiler_compute_tests> --gpu-tiler-only)
 
+	add_test(NAME texture_cache_array_growth
+		COMMAND $<TARGET_FILE:shader_recompiler_compute_tests> --texture-array-growth-only)
+	set_tests_properties(texture_cache_array_growth PROPERTIES ENVIRONMENT "KYTY_FLOOR_LOG=1")
+	add_test(NAME texture_cache_retired_image_release
+		COMMAND $<TARGET_FILE:shader_recompiler_compute_tests> --retired-image-release-only)
 	add_test(NAME texture_cache_layered_image
 		COMMAND $<TARGET_FILE:shader_recompiler_compute_tests> --layered-image-only)
 	add_test(NAME host_image_allocation

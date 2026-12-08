@@ -1,5 +1,6 @@
 #include "common/assert.h"
 #include "common/emulatorConfig.h"
+#include "common/floorStats.h"
 #include "common/hostException.h"
 #include "common/logging/log.h"
 #include "common/subsystems.h"
@@ -230,6 +231,24 @@ struct TextureCacheTestAccess {
     cache.ClearImage(command, id, cache.GetImage(id).backing.format, range, clear);
   }
 
+  static void SetPressureLevel(TextureCache &cache, uint64_t pressure) {
+    cache.m_pressure_gc_memory = pressure;
+  }
+
+  static size_t SlotImages(TextureCache &cache) {
+    size_t count = 0;
+    cache.m_slot_images.ForEach([&](ImageId, Image &) { ++count; });
+    return count;
+  }
+
+  static uint64_t RetiredBytes(const TextureCache &cache) {
+    return cache.m_retired_memory.load(std::memory_order_relaxed);
+  }
+
+  static uint64_t AccountedSize(TextureCache &cache, ImageId id) {
+    return cache.m_slot_images[id].AccountedSize();
+  }
+
   static void ConfigureGarbageCollection(TextureCache &cache,
                                          std::span<const ImageId> oldest,
                                          uint64_t tick, uint64_t pressure) {
@@ -390,6 +409,11 @@ struct TextureCacheTestAccess {
 };
 
 struct RenderExecutorTestAccess {
+  static void DrawIndex(RenderExecutor &executor, CommandBuffer &command,
+                        const DrawIndexArgs &args) {
+    executor.DrawIndex(0, command, args);
+  }
+
   static void DrawAuto(RenderExecutor &executor, CommandBuffer &command,
                        const DrawAutoArgs &args) {
     executor.DrawAuto(0, command, args);
@@ -11452,6 +11476,309 @@ public:
     std::printf("[gpu]     %-32s ok\n", name);
   }
 
+
+  static TextureCache::ImageDesc MakeTiledArrayDesc(const TileSurfaceLayout &surface,
+                                                    uintptr_t address, uint32_t layers,
+                                                    uint32_t levels) {
+    const auto &shape = surface.description;
+    TileSizeAlign slice{};
+    TileSizeOffset offsets[16]{};
+    TilePaddedSize padded[16]{};
+    TileGetTextureSize(shape.format, shape.width, shape.height, levels, shape.tile_mode,
+                       &slice, offsets, padded);
+    auto desc = MakeLinearDesc(address, static_cast<uint64_t>(slice.size) * layers,
+                               vk::Format::eR32Uint, shape.format, Prospero::ImageType::kColor2D,
+                               {shape.width, shape.height, 1}, layers, sizeof(uint32_t), 1);
+    desc.info.tile_mode = shape.tile_mode;
+    desc.info.resources.levels = levels;
+    desc.view_info.level_count = levels;
+    for (uint32_t level = 0; level < levels; ++level) {
+      const auto &mip = offsets[level];
+      desc.info.mip_layout[level] = {
+          mip.src_size ? mip.src_offset : mip.offset,
+          static_cast<uint64_t>(mip.src_size ? mip.src_size : mip.size) * layers,
+          padded[level].width, padded[level].height};
+    }
+    return desc;
+  }
+
+  void CheckTextureArrayGrowth() {
+    CheckArrayGrowth("TextureArrayGrowth", Prospero::TileMode::kStandard64KB,
+                     0x0000000205200000ull, 2);
+    CheckArrayGrowth("RenderTargetArrayGrowth", Prospero::TileMode::kRenderTarget,
+                     0x0000000205400000ull, 2);
+    CheckArrayGrowth("DepthTiledArrayGrowth", Prospero::TileMode::kDepth,
+                     0x0000000205600000ull, 2);
+    CheckArrayGrowth("ArrayGrowthWithNewMip", Prospero::TileMode::kStandard64KB,
+                     0x0000000205800000ull, 1);
+  }
+
+  void CheckArrayGrowth(const char *name, Prospero::TileMode tile_mode, uintptr_t base,
+                        uint32_t cached_levels) {
+    constexpr uint64_t allocation_size = 0x200000;
+    constexpr uint64_t allocation_alignment = 0x10000;
+    constexpr uint32_t extent = 64, levels = 2, cached_layers = 7, layers = 10;
+    constexpr uint32_t cleared = 0x12345678u;
+    EnsureRuntimeContext();
+    TileSurfaceLayout surface{};
+    Require(name, "array layout",
+            TileGetTiledTextureLayout({Prospero::BufferFormat::k32UInt,
+                                       tile_mode,
+                                       TileSurfaceDimension::Dim2D, extent, extent, 1,
+                                       levels, layers},
+                                      surface) &&
+                surface.total_size == surface.block_slice_size * layers &&
+                2 * surface.total_size <= allocation_size,
+            "fixture slices do not fit the test allocation");
+    int64_t direct_offset = -1;
+    Require(name, "direct allocation",
+            Libs::LibKernel::Memory::KernelAllocateDirectMemory(
+                0, Libs::LibKernel::Memory::KernelGetDirectMemorySize(),
+                allocation_size, allocation_alignment, 0, &direct_offset) == 0,
+            "array-growth direct-memory allocation failed");
+    void *mapped = reinterpret_cast<void *>(base);
+    Require(name, "direct mapping",
+            Libs::LibKernel::Memory::KernelMapDirectMemory(
+                &mapped, allocation_size, 0x3, 0x10, direct_offset,
+                allocation_alignment) == 0 &&
+                mapped == reinterpret_cast<void *>(base),
+            "array-growth fixed mapping failed");
+    auto *words = static_cast<uint32_t *>(mapped);
+    for (uint64_t word = 0; word < surface.total_size / sizeof(uint32_t); ++word) {
+      words[word] = static_cast<uint32_t>(
+          ((word * sizeof(uint32_t) / surface.block_slice_size + 1u) << 24u) | word);
+    }
+    std::memcpy(static_cast<uint8_t *>(mapped) + surface.total_size, mapped,
+                static_cast<size_t>(surface.total_size));
+
+    {
+      RenderContext context(m_runtime_context);
+      context.InitializeGpu(nullptr);
+      LibKernel::Memory::InstallGpuResources(&context);
+      auto &scheduler = context.GetCommandScheduler();
+      HW::Context registers{};
+      HW::UserConfig user_config{};
+      HW::Shader shaders{};
+      scheduler.Begin(registers, user_config, shaders);
+      auto &texture_cache = context.GetTextureCache();
+      context.MapMemory(base, allocation_size);
+      const auto make_array = [&](uint64_t offset, uint32_t count, uint32_t mip_count) {
+        return MakeTiledArrayDesc(surface, base + offset, count, mip_count);
+      };
+      auto cached_desc = make_array(0, cached_layers, cached_levels);
+      const auto cached_id = texture_cache.FindImage(cached_desc);
+      (void)texture_cache.FindTexture(cached_id, cached_desc);
+      vk::ClearValue clear{};
+      clear.color.uint32[0] = cleared;
+      // Growing both mip count and layer count requires the full-upload fallback.
+      const bool same_levels = cached_levels == levels;
+      const uint32_t cleared_layers = same_levels ? 1u : cached_layers;
+      TextureCacheTestAccess::ClearImage(texture_cache, scheduler.Current(), cached_id,
+                                         {vk::ImageAspectFlagBits::eColor, 0, cached_levels,
+                                          0, cleared_layers}, clear);
+      auto grown_desc = make_array(0, layers, levels);
+      auto &bytes = Common::FloorStats::Get().tex_upload_bytes;
+      const auto before = bytes.load(std::memory_order_relaxed);
+      const auto grown_id = texture_cache.FindImage(grown_desc);
+      (void)texture_cache.FindTexture(grown_id, grown_desc);
+      Require(name, "replacement image", grown_id && grown_id != cached_id,
+              "growth did not replace the cached image");
+      if (Common::FloorStats::Enabled()) {
+        const auto uploaded = bytes.load(std::memory_order_relaxed) - before;
+        const auto expected = surface.block_slice_size * (same_levels ? layers - cached_layers : layers);
+        Require(name, "guest upload bytes", uploaded == expected,
+                "array growth uploaded an unexpected number of guest bytes");
+      }
+      auto reference_desc = make_array(surface.total_size, layers, levels);
+      const auto reference_id = texture_cache.FindImage(reference_desc);
+      (void)texture_cache.FindTexture(reference_id, reference_desc);
+      for (uint32_t level = 0; level < levels; ++level) {
+        const vk::Extent3D mip{extent >> level, extent >> level, 1};
+        for (uint32_t layer = 0; layer < layers; ++layer) {
+          const auto actual = ReadCachedTexel(name, context, grown_id, {}, mip, layer, level);
+          if (layer < cleared_layers && level < cached_levels) {
+            Require(name, "GPU-written cached layer",
+                    actual == std::vector<u32>(mip.width * mip.height, cleared),
+                    "growth discarded the GPU clear and used stale guest data");
+            continue;
+          }
+          Require(name, "full-upload reference",
+                  actual == ReadCachedTexel(name, context, reference_id, {}, mip, layer, level),
+                  "grown array texels disagree with a separate full upload");
+          if (layer >= cached_layers) {
+            // At (0, 0) the layer selects the swizzle even though the partial upload starts at 7.
+            const auto &layout = surface.mips[level];
+            uint32_t local = 0, slice_xor = 0;
+            Require(name, "CPU tile origin",
+                    TileGetBlockOffset(surface.texture.block, layout.tail_x, layout.tail_y, 0, local) &&
+                        TileGetBlockXor(surface.texture.block, 0, 0, layer, slice_xor),
+                    "CPU tiler could not address the test layer");
+            const auto word = (surface.block_slice_size * layer + layout.offset + (local ^ slice_xor)) /
+                              sizeof(uint32_t);
+            const auto expected = static_cast<uint32_t>(((layer + 1u) << 24u) | word);
+            Require(name, "absolute tile layer", actual.front() == expected,
+                    "partial upload used a relative layer for the tile swizzle");
+          }
+        }
+      }
+
+      context.UnmapMemory(base, allocation_size);
+      scheduler.Finish();
+      context.ShutdownGpu();
+      LibKernel::Memory::InstallGpuResources(nullptr);
+    }
+
+    Require(name, "unmap direct backing",
+            Libs::LibKernel::Memory::KernelMunmap(base, allocation_size) == 0,
+            "array-growth direct mapping release failed");
+    Require(name, "release direct backing",
+            Libs::LibKernel::Memory::KernelReleaseDirectMemory(
+                direct_offset, allocation_size) == 0,
+            "array-growth direct-memory allocation release failed");
+    std::printf("[gpu]     %-32s ok\n", name);
+  }
+
+  void CheckRetiredImageRelease() {
+    constexpr const char *name = "RetiredImageRelease";
+    constexpr uintptr_t base = 0x0000000205300000ull;
+    constexpr uint64_t allocation_size = 0x100000;
+    constexpr uint64_t allocation_alignment = 0x10000;
+    constexpr uint32_t extent = 64, levels = 2, first_layers = 2, at_level_layers = 5,
+                       max_layers = 8;
+    constexpr uintptr_t indirect_args =
+        base + allocation_size - sizeof(vk::DispatchIndirectCommand);
+    constexpr uint64_t release_never = UINT64_MAX;
+    constexpr uint64_t release_always = 0;
+    constexpr uint64_t retired_pressure_share = 4;
+    constexpr uint32_t cleared = 0x12345678u;
+    EnsureRuntimeContext();
+    TileSurfaceLayout surface{};
+    Require(name, "array layout",
+            TileGetTiledTextureLayout({Prospero::BufferFormat::k32UInt,
+                                       Prospero::TileMode::kStandard64KB,
+                                       TileSurfaceDimension::Dim2D, extent, extent, 1,
+                                       levels, max_layers},
+                                      surface) &&
+                surface.total_size == surface.block_slice_size * max_layers &&
+                base + surface.total_size <= indirect_args,
+            "fixture slices do not fit the test allocation");
+    int64_t direct_offset = -1;
+    Require(name, "direct allocation",
+            Libs::LibKernel::Memory::KernelAllocateDirectMemory(
+                0, Libs::LibKernel::Memory::KernelGetDirectMemorySize(),
+                allocation_size, allocation_alignment, 0, &direct_offset) == 0,
+            "retired-release direct-memory allocation failed");
+    void *mapped = reinterpret_cast<void *>(base);
+    Require(name, "direct mapping",
+            Libs::LibKernel::Memory::KernelMapDirectMemory(
+                &mapped, allocation_size, 0x3, 0x10, direct_offset,
+                allocation_alignment) == 0 &&
+                mapped == reinterpret_cast<void *>(base),
+            "retired-release fixed mapping failed");
+    std::memset(mapped, 0, static_cast<size_t>(allocation_size));
+
+    {
+      RenderContext context(m_runtime_context);
+      context.InitializeGpu(nullptr);
+      LibKernel::Memory::InstallGpuResources(&context);
+      auto &scheduler = context.GetCommandScheduler();
+      HW::Context registers{};
+      HW::UserConfig user_config{};
+      HW::Shader shaders{};
+      scheduler.Begin(registers, user_config, shaders);
+      auto &texture_cache = context.GetTextureCache();
+      auto &executor = context.GetRenderExecutor();
+      context.MapMemory(base, allocation_size);
+      const auto find_array = [&](uint32_t array_layers) {
+        auto desc = MakeTiledArrayDesc(surface, base, array_layers, levels);
+        const auto id = texture_cache.FindImage(desc);
+        (void)texture_cache.FindTexture(id, desc);
+        return id;
+      };
+      const auto start_operation = [&] {
+        executor.DispatchDirect(0, scheduler.Current(), 0, 1, 1, 0);
+      };
+      const auto first_id = find_array(first_layers);
+      vk::ClearValue clear{};
+      clear.color.uint32[0] = cleared;
+      TextureCacheTestAccess::ClearImage(
+          texture_cache, scheduler.Current(), first_id,
+          {vk::ImageAspectFlagBits::eColor, 0, levels, 0, first_layers}, clear);
+      const auto images = TextureCacheTestAccess::SlotImages(texture_cache);
+      TextureCacheTestAccess::SetPressureLevel(texture_cache, release_never);
+      (void)find_array(first_layers + 1);
+      start_operation();
+      Require(name, "below the release level",
+              TextureCacheTestAccess::SlotImages(texture_cache) == images + 1,
+              "an operation waited for the GPU to free a replaced image below the release level");
+      TextureCacheTestAccess::SetPressureLevel(texture_cache, release_always);
+      const auto replaced_id = find_array(at_level_layers - 1);
+      start_operation();
+      Require(name, "above the release level",
+              TextureCacheTestAccess::SlotImages(texture_cache) == images,
+              "the next operation kept replaced images past the release level");
+      TextureCacheTestAccess::SetPressureLevel(
+          texture_cache,
+          retired_pressure_share * TextureCacheTestAccess::AccountedSize(texture_cache, replaced_id));
+      const auto at_level_id = find_array(at_level_layers);
+      start_operation();
+      Require(name, "at the release level",
+              TextureCacheTestAccess::SlotImages(texture_cache) == images + 1,
+              "an operation waited for the GPU although the replaced images only reached the "
+              "release level");
+      TextureCacheTestAccess::SetPressureLevel(
+          texture_cache,
+          retired_pressure_share * TextureCacheTestAccess::AccountedSize(texture_cache, at_level_id));
+      (void)find_array(max_layers - 2);
+      RenderExecutorTestAccess::DrawIndex(executor, scheduler.Current(), {});
+      Require(name, "draw with replaced images summing above the release level",
+              TextureCacheTestAccess::SlotImages(texture_cache) == images,
+              "a draw kept replaced images whose sizes together passed the release level");
+      TextureCacheTestAccess::SetPressureLevel(texture_cache, release_always);
+      const auto held_id = find_array(max_layers - 1);
+      RenderExecutorTestAccess::DrawAuto(executor, scheduler.Current(), {});
+      Require(name, "auto draw above the release level",
+              TextureCacheTestAccess::SlotImages(texture_cache) == images,
+              "an auto draw kept replaced images past the release level");
+      // Frank lets a repointed bindless handle hold the retired allocation for a further GPU tick.
+      const auto held_bytes = TextureCacheTestAccess::AccountedSize(texture_cache, held_id);
+      auto release = std::move(texture_cache.on_image_release);
+      unsigned attempts = 0;
+      texture_cache.on_image_release = [&](const ::Libs::Graphics::Image &image) {
+        const bool keep = release && release(image);
+        if (image.info.data.address == base && image.info.resources.layers == max_layers - 1) {
+          return ++attempts == 1 || keep;
+        }
+        return keep;
+      };
+      (void)find_array(max_layers);
+      executor.DispatchIndirect(0, scheduler.Current(), indirect_args, 0);
+      Require(name, "indirect dispatch keeps a referenced image",
+              attempts == 1 && TextureCacheTestAccess::SlotImages(texture_cache) == images + 1 &&
+                  held_bytes > 0 && TextureCacheTestAccess::RetiredBytes(texture_cache) == held_bytes,
+              "retired VRAM was removed while the handle still needed its allocation");
+      executor.DispatchIndirect(0, scheduler.Current(), indirect_args, 0);
+      Require(name, "indirect dispatch releases the image at the next tick",
+              attempts == 2 && TextureCacheTestAccess::SlotImages(texture_cache) == images &&
+                  TextureCacheTestAccess::RetiredBytes(texture_cache) == 0,
+              "an indirect dispatch kept the image or its charge after the last use");
+      texture_cache.on_image_release = std::move(release);
+
+      context.UnmapMemory(base, allocation_size);
+      scheduler.Finish();
+      context.ShutdownGpu();
+      LibKernel::Memory::InstallGpuResources(nullptr);
+    }
+
+    Require(name, "unmap direct backing",
+            Libs::LibKernel::Memory::KernelMunmap(base, allocation_size) == 0,
+            "retired-release direct mapping release failed");
+    Require(name, "release direct backing",
+            Libs::LibKernel::Memory::KernelReleaseDirectMemory(
+                direct_offset, allocation_size) == 0,
+            "retired-release direct-memory allocation release failed");
+    std::printf("[gpu]     %-32s ok\n", name);
+  }
 
   void CheckCubeFaceStorageExpansion() {
     constexpr const char *name = "CubeFaceStorageExpansion";
@@ -40739,6 +41066,18 @@ int main(int argc, char **argv) {
 
   std::setvbuf(stdout, nullptr, _IONBF, 0);
   EnsureConfigInitialized();
+  if (argc == 2 && std::strcmp(argv[1], "--texture-array-growth-only") == 0) {
+    Require("TextureArrayGrowth", "upload counter", Common::FloorStats::Enabled(),
+            "set KYTY_FLOOR_LOG=1 to measure guest upload bytes");
+    VulkanHarness vulkan;
+    vulkan.CheckTextureArrayGrowth();
+    return 0;
+  }
+  if (argc == 2 && std::strcmp(argv[1], "--retired-image-release-only") == 0) {
+    VulkanHarness vulkan;
+    vulkan.CheckRetiredImageRelease();
+    return 0;
+  }
   if (argc == 2 && std::strcmp(argv[1], "--published-large-buffer-only") == 0) {
     const char *mode = std::getenv("KYTY_GC_KEEP_PUBLISHED_LARGE");
     VulkanHarness vulkan;
@@ -41632,6 +41971,8 @@ int main(int argc, char **argv) {
   vulkan.CheckUnifiedImageViewCache();
   vulkan.CheckPackedTextureComponents();
   vulkan.CheckCubeFaceStorageExpansion();
+  vulkan.CheckTextureArrayGrowth();
+  vulkan.CheckRetiredImageRelease();
   if (rasterization) {
     vulkan.CheckGraphicsPushConstantBank();
 #if KYTY_PLATFORM == KYTY_PLATFORM_WINDOWS
