@@ -41153,6 +41153,11 @@ int main(int argc, char **argv) {
     vulkan.CheckRetiredImageRelease();
     return 0;
   }
+  if (argc == 2 && std::strcmp(argv[1], "--obtain-memo-hot-page-only") == 0) {
+    VulkanHarness vulkan;
+    vulkan.CheckObtainMemoHotPage();
+    return 0;
+  }
   if (argc == 2 && std::strcmp(argv[1], "--published-large-buffer-only") == 0) {
     const char *mode = std::getenv("KYTY_GC_KEEP_PUBLISHED_LARGE");
     VulkanHarness vulkan;
@@ -41843,11 +41848,6 @@ int main(int argc, char **argv) {
   }
   if (argc == 2 && std::strcmp(argv[1], "--depth-readback-only") == 0) {
     CheckDepthTargetFootprints();
-    return 0;
-  }
-  if (argc == 2 && std::strcmp(argv[1], "--obtain-memo-hot-page-only") == 0) {
-    VulkanHarness vulkan;
-    vulkan.CheckObtainMemoHotPage();
     return 0;
   }
   if (argc == 2 && std::strcmp(argv[1], "--buffer-cache-gc-only") == 0) {
