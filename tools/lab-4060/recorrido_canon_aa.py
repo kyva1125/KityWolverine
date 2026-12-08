@@ -4,6 +4,7 @@ El llamador proporciona el envío de teclas a la ventana de su PID y escritorio
 de prueba. El objetivo posterior se comprueba leyendo la pantalla de pausa.
 """
 import csv
+import os
 import time
 from contextlib import ExitStack, contextmanager
 from pathlib import Path
@@ -77,6 +78,7 @@ def medir_defensa_canon(trial, captures, parked, key_event, alive):
     if not save.is_dir() or any(not p.resolve().is_relative_to(trial / 'runtime') for p in [save, *save.rglob('*')]):
         raise ValueError('El recorrido requiere un guardado privado en el runtime del ensayo')
     refs = _referencias(trial.parent)
+    practicar_parry = os.environ.get('KYTY_LAB_REINTENTAR_PARRY') == '1'
     limite = time.perf_counter() + 120
 
     def esperar(segundos):
@@ -143,7 +145,8 @@ def medir_defensa_canon(trial, captures, parked, key_event, alive):
                 consecutivos = 0
                 if confirmar_inicio:
                     cambios += 1
-                    guardar(f'canon-espera-{cambios:02d}', ultima)
+                    prefix = 'canon-espera' if nombre == 'canon-inicio' else nombre + '-cambio'
+                    guardar(f'{prefix}-{cambios:02d}', ultima)
             consecutivos += 1
             anterior = estado
             coincide = estado in esperados if esperados else estado != 'sin identificar'
@@ -159,7 +162,12 @@ def medir_defensa_canon(trial, captures, parked, key_event, alive):
     # vuelve a observar el juego, porque morir puede devolver a un aviso previo.
     def atacar(estado):
         if estado == 'parry':
-            pulsar('q', 0.25)  # DefaultKeyboardButton(SDLK_Q) -> PAD_BUTTON_L1.
+            # Q -> PAD_BUTTON_L1. El aviso indica la acción; el golpe puede llegar después.
+            pulsar('q', 0.25)
+            if practicar_parry:
+                for hueco in (0.30, 0.48):
+                    esperar(hueco)
+                    pulsar('q', 0.25)
             return
         if estado == 'leap':
             pulsar('wi', 1.1)
@@ -180,25 +188,34 @@ def medir_defensa_canon(trial, captures, parked, key_event, alive):
         observaciones = csv.writer(fotos)
         observaciones.writerow(('imagen', 'qpc_observacion_s', 'bmp', 'estado_visual', 'correlacion'))
         intervalos = csv.writer(ventanas)
-        intervalos.writerow(('bloque', 'estado_inicial', 'qpc_inicio_s', 'qpc_fin_s'))
+        columnas = ('bloque', 'estado_inicial', 'qpc_inicio_s', 'qpc_fin_s')
+        intervalos.writerow(columnas + (('pulsaciones_L1',) if practicar_parry else ()))
         estado = observar('canon-inicio', observaciones, ESTADOS_JUGABLES, segundos=45, confirmar_inicio=True)
         if estado not in ESTADOS_JUGABLES:
             return 'En 45 s no se confirmó un aviso de combate o el HUD de salud en dos fotogramas nuevos.'
-        parada_intentada = False
+        intentos_parry = 0
+        maximos_parry = 3 if practicar_parry else 1
         for bloque in range(1, 6):
             # Reservar tiempo para observar el resultado y la pausa antes del límite total.
             if limite - time.perf_counter() < 32:
                 break
-            if estado == 'parry' and parada_intentada:
+            if estado == 'parry' and intentos_parry >= maximos_parry:
                 break
             with sin_capturas():
                 inicio = time.perf_counter()
                 atacar(estado)
                 if estado == 'parry':
-                    parada_intentada = True
+                    intentos_parry += 1
                 fin = time.perf_counter()
-                intervalos.writerow((bloque, estado, f'{inicio:.9f}', f'{fin:.9f}'))
-            estado = observar(f'canon-tras-bloque-{bloque}', observaciones, segundos=18)
+                fila = (bloque, estado, f'{inicio:.9f}', f'{fin:.9f}')
+                if practicar_parry:
+                    fila += (3 if estado == 'parry' else 0,)
+                intervalos.writerow(fila)
+            # Cada BMP llega aproximadamente cada 8 s. Una transición intermedia puede
+            # requerir tres fotos para confirmar el próximo aviso en dos imágenes sucesivas.
+            estado = observar(f'canon-tras-bloque-{bloque}', observaciones,
+                              segundos=27 if practicar_parry else 18,
+                              confirmar_inicio=practicar_parry)
             if estado in ('pausa', 'sin identificar'):
                 break
         if estado in ESTADOS_JUGABLES:
