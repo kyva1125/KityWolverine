@@ -27,6 +27,12 @@ En ninguna de las dos versiones hubo un segundo móvil con 30 FPS. Se midió pri
 
 La compilación de control corresponde a `62264ab2` y tiene SHA-256 `afc99bc18425585448cee1eb96a688f70dd3b6319c53ba4eff4834ee837a0c00`. El ejecutable con ambos cambios tiene SHA-256 `a1ed545d8bb1d3efcbcbbd3be9377d7dc7724a44f5e03792493e153be023e592`.
 
+### Última prueba del 8 de diciembre
+
+Con el mismo ejecutable, guardado y caché se activó `KYTY_INDIRECT_REPLAY=1`. En 307,72 s se presentaron 4975 fotogramas, con **16,17 FPS de media**, 6 fotogramas en el peor segundo y una pausa máxima de 593,68 ms. Shred dio 17,27 FPS, el primer ataque 13,42 y el combate siguiente 12,73. Ninguna ventana móvil de un segundo alcanzó los 30 FPS. Los 46 informes del motor mostraron dibujos preparados para reutilizar. Ninguno registró una reutilización efectiva. Con la opción apagada, el mismo ejecutable había dado 16,32 FPS de media. [Datos de los tres ensayos](mediciones-4060-2026-12-08.csv)
+
+En una partida privada distinta, la primera cinemática de Logan y un nuevo autoguardado de Back In Action confirmaron el inicio de la campaña. Queda pendiente medir esa cinemática durante un intervalo identificado de 30 segundos. También queda pendiente ejecutar la regresión de búferes tras corregir su filtro de CTest. El primer intento terminó en una comprobación antigua de shaders antes de llegar a la regresión. La prueba de colas paralelas se canceló antes de arrancar.
+
 ## Qué se midió el 5 de diciembre de 2026
 
 En Back In Action se usó una copia del mismo autoguardado. El juego marcó 640 × 360 internos en Shred. Los recorridos largos incluyen 192 s en ese aviso, 36 s desde el primer ataque, otros 48 s de combate y las transiciones entre estos tramos. Se calcularon las medias con las presentaciones reales y el tiempo transcurrido. La columna de peor segundo cuenta los fotogramas en la ventana móvil menos favorable.
