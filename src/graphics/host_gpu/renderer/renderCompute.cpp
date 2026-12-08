@@ -1535,6 +1535,7 @@ void RenderExecutor::DispatchDirect(uint64_t submit_id, CommandBuffer& buffer,
                                     uint32_t thread_group_z, uint32_t mode) {
 	EXIT_IF(buffer.IsInvalid());
 	QueueDispatchTimer queue_timer;
+	m_context.GetTextureCache().ReleaseRetiredImages();
 	DispatchRunPost run_post(m_context, buffer);
 	m_context.GetCommandScheduler().PopPendingOperations();
 	auto& ctx    = buffer.GetRegisters();
@@ -2407,6 +2408,8 @@ void RenderExecutor::CommitQueuedDispatches(CommandBuffer& buffer) {
 	for (size_t i = 0; i < queue.count; i++) {
 		auto& entry = *queue.entries[i];
 		EXIT_IF(buffer.IsInvalid());
+		// Preparation ran off the renderer lock. Only the commit owns the command buffer.
+		m_context.GetTextureCache().ReleaseRetiredImages();
 		if (entry.post_only) {
 			run.packet    = entry.run_packet;
 			run.continues = entry.run_continues;
@@ -2460,6 +2463,7 @@ void RenderExecutor::DispatchIndirect(uint64_t submit_id, CommandBuffer& buffer,
                                       uint32_t mode) {
 	EXIT_IF(buffer.IsInvalid() || args_addr == 0 || (args_addr & 3u) != 0);
 	QueueDispatchTimer queue_timer;
+	m_context.GetTextureCache().ReleaseRetiredImages();
 	DispatchRunPost run_post(m_context, buffer);
 	// The arguments are thread counts: IndirectDispatchGroups converts them on the GPU, and the
 	// shader bounds its threads by the counts it reads from the same memory.

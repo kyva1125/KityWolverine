@@ -164,6 +164,7 @@ TexUploadStats& GetTexUploadStats() {
 }
 
 constexpr uint64_t NumFramesBeforeRemoval = 32;
+constexpr uint64_t RetiredPressureShare   = 4;
 // Overlapping aliases (transient render targets sharing memory) stay registered until unused for
 // this many presented frames as well; see AliasAgeByFrames.
 constexpr uint64_t AliasFramesBeforeRemoval = 4;
@@ -375,12 +376,12 @@ TextureCache::TextureCache(GraphicContext& graphics, CommandScheduler& scheduler
 	if (const auto cap = CacheCapBytes("KYTY_TEXTURE_CACHE_MB",
 	                                   m_graphics.CanReportMemoryUsage() ? m_graphics.GetTotalMemoryBudget() : 0);
 	    cap != UINT64_MAX) {
-		m_pressure_gc_memory = std::min(m_pressure_gc_memory, cap);
+		m_pressure_gc_memory = std::min(PressureThreshold(), cap);
 		m_critical_gc_memory = std::min(m_critical_gc_memory, cap + cap / 4);
 		m_trigger_gc_memory  = std::min(m_trigger_gc_memory, cap / 4 * 3);
 		LOGF("TextureCache: thresholds capped at %" PRIu64 " MB (trigger %" PRIu64 ", critical %" PRIu64
 		     " MB)\n",
-		     m_pressure_gc_memory >> 20u, m_trigger_gc_memory >> 20u, m_critical_gc_memory >> 20u);
+		     PressureThreshold() >> 20u, m_trigger_gc_memory >> 20u, m_critical_gc_memory >> 20u);
 	}
 }
 
@@ -638,18 +639,20 @@ void TextureCache::DeleteImage(ImageId id) {
 			m_surface_metas.erase(metadata);
 		}
 	}
+	const auto retired_bytes = image->AccountedSize();
 	UnregisterImage(id);
 	// Also between guest command buffers (a guest unmap runs there): command buffers submitted
 	// earlier may still be sampling the image on the GPU. Destroying it at once let them read
 	// freed memory (device loss at the title, 2026-10-04).
-	m_scheduler.DeferRelease([this, id] { ReleaseImage(id); });
+	m_retired_memory.fetch_add(retired_bytes, std::memory_order_relaxed);
+	m_scheduler.DeferRelease([this, id, retired_bytes] { ReleaseImage(id, retired_bytes); });
 }
 
-void TextureCache::ReleaseImage(ImageId id) {
+void TextureCache::ReleaseImage(ImageId id, uint64_t retired_bytes) {
 	const auto* image = m_slot_images.try_get(id);
 	if (image != nullptr && on_image_release && on_image_release(*image)) {
 		// Work recorded with the repointed slot runs until the current tick is done.
-		m_scheduler.DeferRelease([this, id] { ReleaseImage(id); });
+		m_scheduler.DeferRelease([this, id, retired_bytes] { ReleaseImage(id, retired_bytes); });
 		return;
 	}
 	if (image != nullptr && !m_scheduler.IsFree(image->tick_accessed_last)) {
@@ -661,10 +664,11 @@ void TextureCache::ReleaseImage(ImageId id) {
 			     image->info.extent.width, image->info.extent.height, image->info.data.address,
 			     image->tick_accessed_last);
 		}
-		m_scheduler.DeferRelease([this, id] { ReleaseImage(id); });
+		m_scheduler.DeferRelease([this, id, retired_bytes] { ReleaseImage(id, retired_bytes); });
 		return;
 	}
 	m_slot_images.erase(id);
+	m_retired_memory.fetch_sub(retired_bytes, std::memory_order_relaxed);
 	Profiler::Add(Profiler::Counter::ImagesDestroyed);
 }
 
@@ -3090,6 +3094,12 @@ void TextureCache::ReleaseDroppedByGuest(ImageId id) {
 	}
 }
 
+void TextureCache::ReleaseRetiredImages() {
+	if (m_retired_memory.load(std::memory_order_relaxed) > PressureThreshold() / RetiredPressureShare) {
+		(KYTY_SUBMIT_REASON(), m_scheduler.Finish());
+	}
+}
+
 void TextureCache::RunGarbageCollector() {
 	std::scoped_lock lock {m_lock};
 	m_gc_tick++;
@@ -3134,10 +3144,10 @@ void TextureCache::RunGarbageCollector() {
 	// target): the thresholds sit that far below what the cache holds, so the collector frees its
 	// oldest images until there is room again.
 	if (m_trigger_gc_memory != m_applied_trigger_gc_memory ||
-	    m_pressure_gc_memory != m_applied_pressure_gc_memory ||
+	    PressureThreshold() != m_applied_pressure_gc_memory ||
 	    m_critical_gc_memory != m_applied_critical_gc_memory) {
 		m_base_trigger_gc_memory  = m_trigger_gc_memory;
-		m_base_pressure_gc_memory = m_pressure_gc_memory;
+		m_base_pressure_gc_memory = PressureThreshold();
 		m_base_critical_gc_memory = m_critical_gc_memory;
 	}
 	const auto shared_shortfall = m_graphics.MemoryShortfall();
@@ -3163,7 +3173,7 @@ void TextureCache::RunGarbageCollector() {
 		m_critical_gc_memory = m_base_critical_gc_memory;
 	}
 	m_applied_trigger_gc_memory  = m_trigger_gc_memory;
-	m_applied_pressure_gc_memory = m_pressure_gc_memory;
+	m_applied_pressure_gc_memory = PressureThreshold();
 	m_applied_critical_gc_memory = m_critical_gc_memory;
 	if (!m_guest_dropped.empty()) {
 		// Engine method: the guest's own streaming dropped these textures from its heaps, as an
@@ -3251,7 +3261,7 @@ void TextureCache::RunGarbageCollector() {
 		m_gc_written_back_bytes_frame = 0;
 	}
 	const auto collect = [&](bool allow_aggressive) {
-		bool pressured  = CollectableMemory() >= m_pressure_gc_memory;
+		bool pressured  = CollectableMemory() >= PressureThreshold();
 		bool aggressive = allow_aggressive && CollectableMemory() >= m_critical_gc_memory;
 		// Ages in frames. This collector runs once per guest submission, and a title can
 		// submit a hundred times a frame: an age counted in its ticks evicted textures inside
@@ -3270,7 +3280,7 @@ void TextureCache::RunGarbageCollector() {
 		uint64_t           byte_budget     = 0;
 		size_t             deletions       = 10;
 		if (pressured || aggressive) {
-			const auto threshold = aggressive ? m_critical_gc_memory : m_pressure_gc_memory;
+			const auto threshold = aggressive ? m_critical_gc_memory : PressureThreshold();
 			const auto excess    = CollectableMemory() - threshold;
 			byte_budget = aggressive ? std::max<uint64_t>(64 * MiB, excess / 4)
 			                         : std::max<uint64_t>(16 * MiB, excess / 8);
@@ -3440,7 +3450,7 @@ void TextureCache::RunGarbageCollector() {
 				deletions >>= 2;
 				aggressive = false;
 			}
-			if (CollectableMemory() < m_pressure_gc_memory && pressured) {
+			if (CollectableMemory() < PressureThreshold() && pressured) {
 				deletions >>= 1;
 				pressured = false;
 			}
@@ -3466,7 +3476,7 @@ void TextureCache::RunGarbageCollector() {
 		LOGF("TexStats: runs=%" PRIu64 " frame=%" PRIu64 " images=%" PRIu64 " image_bytes=%" PRIu64
 		     "MB device_used=%" PRIu64 "MB pressure=%" PRIu64 "MB critical=%" PRIu64 "MB\n",
 		     m_gc_tick, m_graphics.presented_frames.load(std::memory_order_relaxed), images,
-		     bytes >> 20u, m_total_used_memory >> 20u, m_pressure_gc_memory >> 20u,
+		     bytes >> 20u, m_total_used_memory >> 20u, PressureThreshold() >> 20u,
 		     m_critical_gc_memory >> 20u);
 		LOGF("TexGc: visited=%" PRIu64 " freed=%" PRIu64 " (%" PRIu64 "MB) written_back=%" PRIu64
 		     " gone=%" PRIu64 " depth=%" PRIu64 " gpu_tiled=%" PRIu64 " gpu_unpressured=%" PRIu64

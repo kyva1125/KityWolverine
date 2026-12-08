@@ -4065,6 +4065,7 @@ void RenderExecutor::DrawIndex(uint64_t submit_id, CommandBuffer& buffer,
 
 	EXIT_IF(buffer.IsInvalid());
 	EXIT_IF(args.offset_source == DrawOffsetSource::DrawState && args.first_instance != 0);
+	m_context.GetTextureCache().ReleaseRetiredImages();
 	m_context.GetCommandScheduler().PopPendingOperations();
 	// KYTY_CPU_COST: the indexed draw's own path up to its render state (the renderer mutex,
 	// the metadata/copy/resolve checks, the index source), and what follows the draw.
@@ -4196,6 +4197,7 @@ void RenderExecutor::DrawAuto(uint64_t submit_id, CommandBuffer& buffer, const D
 
 	EXIT_IF(buffer.IsInvalid());
 	EXIT_IF(args.offset_source == DrawOffsetSource::DrawState && args.first_instance != 0);
+	m_context.GetTextureCache().ReleaseRetiredImages();
 	m_context.GetCommandScheduler().PopPendingOperations();
 	std::optional<CpuCost::Phase> cpu_begin_phase_(std::in_place, "DrawAuto::Begin"); // as in DrawIndex
 	auto& ucfg   = buffer.GetUserConfig();
@@ -4721,13 +4723,9 @@ bool RenderExecutor::ReplayIndirectDraw(uint64_t submit_id, CommandBuffer& buffe
 	    MeshArgsRun().generation != base.args_run_generation) {
 		return fail(RenderStats::IndirectReplayNote::ArgsRun);
 	}
-	const auto* entry = MeshArgsRun().Peek(packet);
-	if (entry == nullptr || entry->args != gpu_args_address || entry->buffer == nullptr ||
-	    entry->buffer != base.mesh_indirect_buffer) {
-		return fail(RenderStats::IndirectReplayNote::ArgsRun);
-	}
 	EXIT_IF(buffer.IsInvalid());
 	auto& scheduler = m_context.GetCommandScheduler();
+	m_context.GetTextureCache().ReleaseRetiredImages();
 	scheduler.PopPendingOperations();
 	Common::LockGuard lock = [&]() -> Common::LockGuard {
 		KYTY_PROFILER_BLOCK("Renderer mutex wait");
@@ -4736,6 +4734,11 @@ bool RenderExecutor::ReplayIndirectDraw(uint64_t submit_id, CommandBuffer& buffe
 	if (scheduler.CurrentTick() != base.tick || &buffer != base.buffer ||
 	    !buffer.IsRendering() || !(buffer.CurrentRenderState() == base.rendering)) {
 		return fail(RenderStats::IndirectReplayNote::CommandChanged);
+	}
+	const auto* entry = MeshArgsRun().Peek(packet);
+	if (entry == nullptr || entry->args != gpu_args_address || entry->buffer == nullptr ||
+	    entry->buffer != base.mesh_indirect_buffer) {
+		return fail(RenderStats::IndirectReplayNote::ArgsRun);
 	}
 	if (m_last_commit.generation != base.commit_generation) {
 		return fail(RenderStats::IndirectReplayNote::CommitChanged);
@@ -4864,6 +4867,7 @@ bool RenderExecutor::ReplayMultiDraw(uint64_t submit_id, CommandBuffer& buffer,
 	}
 	EXIT_IF(buffer.IsInvalid());
 	auto& scheduler = m_context.GetCommandScheduler();
+	m_context.GetTextureCache().ReleaseRetiredImages();
 	scheduler.PopPendingOperations();
 	Common::LockGuard lock = [&]() -> Common::LockGuard {
 		KYTY_PROFILER_BLOCK("Renderer mutex wait");

@@ -166,6 +166,7 @@ bool RenderExecutor::UpscaleFsr(vk::CommandBuffer command, const Pssr::Request& 
 
 void RenderExecutor::ProcessPssr(CommandBuffer& buffer, const Pssr::Request& request) {
 	EXIT_IF(buffer.IsInvalid());
+	m_context.GetTextureCache().ReleaseRetiredImages();
 	m_context.GetCommandScheduler().PopPendingOperations();
 	Common::LockGuard lock(m_context.GetMutex());
 	ShaderTextureResource input_descriptor {}, output_descriptor {};

@@ -105,6 +105,8 @@ public:
 	void UnmapMemory(uint64_t address, uint64_t size);
 	void ProcessDownloadImages();
 	void RunGarbageCollector();
+	// Check at a recording boundary, before acquiring handles for the next draw or dispatch.
+	void ReleaseRetiredImages();
 	// The guest no longer refers to this bindless image from any heap entry (it replaced or
 	// cleared them): free it once no draw has used it for a few frames (engine method).
 	void ReleaseDroppedByGuest(ImageId id);
@@ -119,13 +121,15 @@ public:
 	// a new game, every time (2026-10-07, ISSUES #17); the collector's own thresholds use
 	// CollectableMemory.
 	[[nodiscard]] bool UnderPressure() const noexcept {
-		return m_total_used_memory >= m_pressure_gc_memory;
+		return m_total_used_memory >= PressureThreshold();
 	}
 	// v386 [mem-census]: what the cache holds.
 	[[nodiscard]] uint64_t TotalUsedMemory() const noexcept { return m_total_used_memory; }
 	[[nodiscard]] uint64_t PinnedMemory() const noexcept { return m_pinned_bytes; }
 	[[nodiscard]] size_t   ImageCount() const noexcept { return m_slot_images.size(); }
-	[[nodiscard]] uint64_t PressureThreshold() const noexcept { return m_pressure_gc_memory; }
+	[[nodiscard]] uint64_t PressureThreshold() const noexcept {
+		return m_pressure_gc_memory.load(std::memory_order_relaxed);
+	}
 	[[nodiscard]] size_t   EvictableCount() const noexcept { return m_bindless_evictable.size(); }
 	[[nodiscard]] uint64_t EvictableBytes() const noexcept { return m_evictable_bytes; }
 	// v387: the collector's totals since start ([mem-census]): images freed, MB freed, of them
@@ -251,7 +255,7 @@ private:
 	void                      RegisterImage(ImageId id);
 	void                      UnregisterImage(ImageId id);
 	void                      DeleteImage(ImageId id);
-	void                      ReleaseImage(ImageId id);
+	void                      ReleaseImage(ImageId id, uint64_t retired_bytes);
 	void                      FreeImage(ImageId id);
 	void                      TouchImage(Image& image);
 	void                      TrackImage(ImageId id);
@@ -357,8 +361,9 @@ private:
 	std::unordered_set<ImageId>                       m_bindless_evictable;
 	std::map<uint64_t, MetaDataInfo>                  m_surface_metas;
 	uint64_t                                          m_total_used_memory  = 0;
+	std::atomic<uint64_t>                             m_retired_memory     = 0;
 	uint64_t                                          m_trigger_gc_memory  = 0;
-	uint64_t                                          m_pressure_gc_memory = 1536ull * 1024 * 1024;
+	std::atomic<uint64_t>                             m_pressure_gc_memory = 1536ull * 1024 * 1024;
 	// The thresholds as configured; the ones above come down from them while memory is short
 	// (GraphicContext::MemoryShortfall: device use past 90 % of the video memory target).
 	uint64_t                                          m_base_trigger_gc_memory  = 0;
