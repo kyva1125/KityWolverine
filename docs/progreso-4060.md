@@ -1,8 +1,18 @@
-# Wolverine en la RTX 4060, 5 de diciembre de 2026
+# Wolverine en la RTX 4060
 
 El objetivo es sostener **30 FPS renderizados por el juego desde el comienzo de la campaña hasta los créditos**. Las mediciones se hicieron en Windows con una RTX 4060 de 8 GB, un i5-14600KF y 32 GB de RAM. Los datos del juego siguieron en el HDD y las cachés precalentadas del emulador estaban en NVMe. La generación de fotogramas estuvo apagada.
 
-## Qué se midió
+## Cambios de Kyty en Frank, 8 de diciembre de 2026
+
+Cuando crece un array de texturas compatible, Frank copia las capas existentes desde la imagen de Vulkan y sube desde memoria invitada sólo las capas nuevas. La copia conserva los cambios que hizo la GPU en las capas anteriores. El código comprueba el formato y la disposición de los mipmaps antes de usar esta ruta. Cuando añade un nivel de mipmap además de capas, utiliza la subida completa. [Propuesta original #2716](https://github.com/KytyPS5/KytyPS5/pull/2716)
+
+Frank también cuenta los bytes que ocupan las imágenes retiradas de la caché mientras la GPU aún puede utilizarlas. Si esos bytes superan la cuarta parte del umbral de presión de la caché, el emulador espera a la GPU en un límite entre comandos para poder liberar memoria. Una imagen que todavía tenga una referencia sigue contando hasta que se destruye. [Propuesta original #2717](https://github.com/KytyPS5/KytyPS5/pull/2717)
+
+Se compiló el emulador en Release. Las pruebas Vulkan `texture_cache_array_growth` y `texture_cache_retired_image_release` pasaron en la RTX 4060 con `KYTY_RECORD_THREAD=0` y con `KYTY_RECORD_THREAD=1`. Verifican los texels de las capas 7 a 9, los bytes subidos y la vida de las imágenes al dibujar o despachar cómputo indirecto. El efecto sobre los FPS y los tirones de Wolverine queda pendiente de medir.
+
+También se recompiló la base `62264ab2` y se compararon los mismos diez controles. En ambas compilaciones pasaron los kernels de tiling y el solapamiento de mipmaps. Los otros ocho controles reprodujeron los mismos fallos en la caché de funciones de shader, la política de formatos de render target o el cambio de asociación de stencil.
+
+## Qué se midió el 5 de diciembre de 2026
 
 En Back In Action se usó una copia del mismo autoguardado. El juego marcó 640 × 360 internos en Shred. Los recorridos largos incluyen 192 s en ese aviso, 36 s desde el primer ataque, otros 48 s de combate y las transiciones entre estos tramos. Se calcularon las medias con las presentaciones reales y el tiempo transcurrido. La columna de peor segundo cuenta los fotogramas en la ventana móvil menos favorable.
 
