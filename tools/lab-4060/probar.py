@@ -40,7 +40,16 @@ if '--cache-jugador' in sys.argv:
     assert (cache_source/'lecturas-trask.json').is_file()
 for path in baseline.glob('*'):
     if path.is_file() and path.suffix.lower() in {'.exe','.dll'}:
-        if path.name=='kyty_emulator.exe' and '--build-4060' in sys.argv:
+        if path.name=='kyty_emulator.exe' and '--build-verificado' in sys.argv:
+            source, = [Path(arg.removeprefix('--ruta-exe=')) for arg in sys.argv if arg.startswith('--ruta-exe=')]
+            digest, = [arg.removeprefix('--sha-exe=') for arg in sys.argv if arg.startswith('--sha-exe=')]
+            shutil.copy2(source, rt/path.name)
+            with (rt/path.name).open('rb') as stream:
+                actual = hashlib.file_digest(stream, 'sha256').hexdigest()
+            if actual != digest:
+                raise ValueError(f'El ejecutable de la prueba tiene SHA-256 {actual}; se esperaba {digest}.')
+            (experiment/'sha256-binario.txt').write_text(actual+'\n', encoding='ascii')
+        elif path.name=='kyty_emulator.exe' and '--build-4060' in sys.argv:
             shutil.copy2(frank/'kyty_4060.exe',rt/path.name)
         elif path.name=='kyty_emulator.exe' and '--build-local' in sys.argv:
             shutil.copy2(frank.parent/'KityWolverine/_Build/local-rel'/path.name,rt/path.name)

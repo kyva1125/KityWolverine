@@ -2,6 +2,7 @@
 from datetime import datetime
 from pathlib import Path
 import argparse
+import re
 import subprocess
 import sys
 import time
@@ -69,10 +70,18 @@ if __name__ == '__main__':
     variants.add_argument('--viewport', choices=('off', 'on', 'stats'))
     variants.add_argument('--tirones-shred', action='store_true')
     variants.add_argument('--inicio-campana', action='store_true')
-    parser.add_argument('--binario-local', choices=('anterior', 'actual', 'sin-reloj'))
+    binaries = parser.add_mutually_exclusive_group()
+    binaries.add_argument('--binario-local', choices=('anterior', 'actual', 'sin-reloj'))
+    binaries.add_argument('--binario-verificado', nargs=2, metavar=('EXE', 'SHA256'))
     parser.add_argument('--sin-capturas-intermedias', action='store_true')
     parser.add_argument('--continuar-canon', action='store_true')
     options = parser.parse_args()
+    if options.binario_verificado:
+        binary, digest = options.binario_verificado
+        binary = Path(binary).resolve()
+        digest = digest.lower()
+        if not binary.is_file() or not re.fullmatch(r'[0-9a-f]{64}', digest):
+            parser.error('Se requiere un ejecutable existente y su SHA-256 completo.')
     if options.viewport and options.binario_local:
         parser.error('La caché de viewport se compara con la compilación local de su rama.')
     if options.viewport == 'stats' and options.sin_capturas_intermedias:
@@ -115,6 +124,8 @@ if __name__ == '__main__':
             prefix = 'inicio-campana-'
         if options.binario_local:
             prefix = f'local-{options.binario_local}-' + ('' if prefix == 'despues-roblox-' else prefix)
+        if options.binario_verificado:
+            prefix = f'bin-{digest[:12]}-' + ('' if prefix == 'despues-roblox-' else prefix)
         if options.precarga_leap:
             prefix = 'precarga-leap-' if prefix == 'despues-roblox-' else prefix + 'precarga-leap-'
         if options.sin_capturas_intermedias:
@@ -129,12 +140,16 @@ if __name__ == '__main__':
             build = '--build-sin-reloj'
         elif options.viewport in ('off', 'on'):
             build = '--build-viewport-verificado'
+        if options.binario_verificado:
+            build = '--build-verificado'
         command = [sys.executable, '-B', str(base/'probar.py'), name,
                    '--escala-baja',build,'--cache-jugador','--caches-nvme',
                    '--medir-disco','--sin-traza','--perfil-jugador','KYTY_GC_KEEP_TILED=1',
                    'KYTY_GC_DEFER_REPUBLISH=1','KYTY_GC_KEEP_HOST_ZONES=1','KYTY_PRECOMPILE=1',
                    'KYTY_PRECOMPILE_WAIT=1','KYTY_GPL_WARM=1','KYTY_GPL_WARM_WAIT=1',
                    'KYTY_PIPELINE_RECIPES=1','KYTY_VMA_BLOCK_MB=64']
+        if options.binario_verificado:
+            command.extend([f'--ruta-exe={binary}', f'--sha-exe={digest}'])
         if options.inicio_campana:
             command.append('--inicio-campana')
         else:
