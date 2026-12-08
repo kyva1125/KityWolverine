@@ -11,6 +11,7 @@
 #include "common/file.h"
 #include "common/logging/log.h"
 #include "common/profiler.h"
+#include "common/sampler.h"
 #include "common/systemInfo.h"
 #include "common/threads.h"
 #include "common/timer.h"
@@ -996,10 +997,31 @@ static void RecordGuestFrameTime(uint64_t frame, uint64_t ticks, uint64_t freque
 		}
 		return file;
 	}(), &std::fclose);
+	static const std::unique_ptr<std::FILE, decltype(&std::fclose)> cpu_output([]() -> std::FILE* {
+		if (!output || !Common::Sampler::FrameCpuEnabled()) return nullptr;
+		const std::filesystem::path path(std::getenv("KYTY_PRESENT_TIMES_FILE"));
+		const auto cpu_path = path.parent_path() / (path.stem().string() + "-cpu.csv");
+		auto* file = std::fopen(cpu_path.string().c_str(), "wx");
+		if (file == nullptr) {
+			std::perror("KYTY_PRESENT_THREAD_CPU");
+		} else {
+			std::fputs("frame,ticks,frequency,gpu_tid,gpu_generation,gpu_user_100ns,gpu_kernel_100ns,"
+			           "gpu_sample_begin_ticks,gpu_sample_end_ticks,gpu_cpu_status,gpu_cpu_error\n", file);
+		}
+		return file;
+	}(), &std::fclose);
 	if (output) {
+		if (cpu_output) {
+			const auto sample = Common::Sampler::ReadFrameCpu(ticks, frequency);
+			std::fprintf(cpu_output.get(), "%" PRIu64 ",%" PRIu64 ",%" PRIu64 ",%" PRIu32 ",%" PRIu64
+			             ",%" PRIu64 ",%" PRIu64 ",%" PRIu64 ",%" PRIu64 ",%s,%" PRIu32 "\n",
+			             frame, ticks, frequency, sample.tid, sample.generation, sample.user_100ns,
+			             sample.kernel_100ns, sample.begin_ticks, sample.end_ticks, sample.status, sample.error);
+		}
 		std::fprintf(output.get(), "%" PRIu64 ",%" PRIu64 ",%" PRIu64 "\n", frame, ticks, frequency);
 		if (frame % 32u == 0) {
 			std::fflush(output.get());
+			if (cpu_output) std::fflush(cpu_output.get());
 		}
 	}
 }

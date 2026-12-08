@@ -1645,6 +1645,7 @@ void GuestGpu::ThreadRun(void* data) {
 
 void GuestGpu::ThreadRunRole(GuestGpu* gpu, uint32_t role) {
 	EXIT_IF(gpu == nullptr || role > 1);
+	const Common::Sampler::FrameCpuWorker frame_cpu_worker(role == 0);
 	if (role == 0) {
 		KYTY_PROFILER_THREAD("Thread_Gpu");
 		Common::PreferPerformanceCores("GPU thread");

@@ -1,6 +1,7 @@
 #include "common/sampler.h"
 
 #include "common/assert.h"
+#include "common/timer.h"
 
 #include <algorithm>
 #include <atomic>
@@ -40,6 +41,85 @@ std::atomic<uint64_t> g_unwind_faults {0};
 
 bool InUnwind() noexcept {
 	return t_in_unwind;
+}
+
+bool FrameCpuEnabled() {
+	static const bool enabled = [] {
+		const char* flag = std::getenv("KYTY_PRESENT_THREAD_CPU");
+		const char* path = std::getenv("KYTY_PRESENT_TIMES_FILE");
+		return flag != nullptr && std::strcmp(flag, "1") == 0 && path != nullptr && *path != '\0';
+	}();
+	return enabled;
+}
+
+namespace {
+struct FrameCpuTarget {
+	std::mutex mutex;
+	HANDLE handle = nullptr;
+	uint32_t tid = 0;
+	uint64_t generation = 0;
+	uint32_t error = 0;
+};
+FrameCpuTarget g_frame_cpu;
+
+uint64_t FileTime100ns(FILETIME value) {
+	return (static_cast<uint64_t>(value.dwHighDateTime) << 32u) | value.dwLowDateTime;
+}
+} // namespace
+
+FrameCpuWorker::FrameCpuWorker(bool main_gpu_worker) {
+	if (!main_gpu_worker || !FrameCpuEnabled()) return;
+	std::lock_guard lock(g_frame_cpu.mutex);
+	if (g_frame_cpu.handle != nullptr) CloseHandle(g_frame_cpu.handle);
+	g_frame_cpu.tid = GetCurrentThreadId();
+	m_generation = ++g_frame_cpu.generation;
+	HANDLE handle = nullptr;
+	const BOOL ok = DuplicateHandle(GetCurrentProcess(), GetCurrentThread(), GetCurrentProcess(),
+	                                &handle, THREAD_QUERY_LIMITED_INFORMATION, FALSE, 0);
+	g_frame_cpu.error = ok ? 0 : GetLastError();
+	g_frame_cpu.handle = ok ? handle : nullptr;
+}
+
+FrameCpuWorker::~FrameCpuWorker() {
+	if (m_generation == 0) return;
+	std::lock_guard lock(g_frame_cpu.mutex);
+	if (g_frame_cpu.generation != m_generation) return;
+	if (g_frame_cpu.handle != nullptr) CloseHandle(g_frame_cpu.handle);
+	g_frame_cpu.handle = nullptr;
+	g_frame_cpu.tid = 0;
+}
+
+FrameCpuSample ReadFrameCpu(uint64_t frame_ticks, uint64_t frequency) {
+	FrameCpuSample sample;
+	std::lock_guard lock(g_frame_cpu.mutex);
+	sample.tid = g_frame_cpu.tid;
+	sample.generation = g_frame_cpu.generation;
+	if (sample.tid == 0) return sample;
+	if (g_frame_cpu.handle == nullptr) {
+		sample.status = "open_failed";
+		sample.error = g_frame_cpu.error;
+		return sample;
+	}
+	FILETIME created {}, exited {}, kernel {}, user {};
+	sample.begin_ticks = Common::Timer::QueryPerformanceCounter();
+	const BOOL ok = GetThreadTimes(g_frame_cpu.handle, &created, &exited, &kernel, &user);
+	sample.error = ok ? 0 : GetLastError();
+	sample.end_ticks = Common::Timer::QueryPerformanceCounter();
+	if (!ok) {
+		sample.status = "query_failed";
+		return sample;
+	}
+	sample.user_100ns = FileTime100ns(user);
+	sample.kernel_100ns = FileTime100ns(kernel);
+	if (frequency == 0 || sample.begin_ticks < frame_ticks || sample.end_ticks < sample.begin_ticks) {
+		sample.status = "invalid_clock";
+	} else if (sample.end_ticks - frame_ticks > frequency / 1000) {
+		// Bound each endpoint's wall-clock displacement from its CSV timestamp to one ms.
+		sample.status = "late";
+	} else {
+		sample.status = "ok";
+	}
+	return sample;
 }
 
 namespace {
@@ -1029,6 +1109,11 @@ void RegisterCurrentThread(const char* name) {
 }
 
 #else
+
+bool FrameCpuEnabled() { return false; }
+FrameCpuWorker::FrameCpuWorker(bool /*main_gpu_worker*/) {}
+FrameCpuWorker::~FrameCpuWorker() = default;
+FrameCpuSample ReadFrameCpu(uint64_t /*frame_ticks*/, uint64_t /*frequency*/) { return {}; }
 
 bool InUnwind() noexcept {
 	return false;

@@ -19,10 +19,44 @@ def bracket(samples, begin, end):
     return samples[left:right + 1]
 
 
+def gpu_cpu_interval(path, presents, frame):
+    """Deltas del mismo trabajador entre dos marcas QPC verificadas contra el CSV principal."""
+    wanted = {frame - 1, frame}
+    endpoints = sorted((r for r in presents if int(r['frame']) in wanted), key=lambda r: int(r['frame']))
+    samples = sorted((r for r in rows(path) if int(r['frame']) in wanted), key=lambda r: int(r['frame']))
+    if len(samples) != 2 or len(endpoints) != 2:
+        raise ValueError('faltan extremos o hay fotogramas duplicados')
+    for expected, p, s in zip((frame - 1, frame), endpoints, samples, strict=True):
+        key = tuple(int(p[k]) for k in ('frame', 'ticks', 'frequency'))
+        if key[0] != expected or key != tuple(int(s[k]) for k in ('frame', 'ticks', 'frequency')):
+            raise ValueError('las marcas no coinciden con presentaciones.csv')
+        if s['gpu_cpu_status'] != 'ok':
+            raise ValueError(f"fotograma {expected}: {s['gpu_cpu_status']} (Win32 {s['gpu_cpu_error']})")
+        begin, end = int(s['gpu_sample_begin_ticks']), int(s['gpu_sample_end_ticks'])
+        if key[2] <= 0 or not key[1] <= begin <= end or end - key[1] > key[2] // 1000:
+            raise ValueError('la lectura de CPU queda fuera del margen de 1 ms')
+    a, b = samples
+    if (int(a['gpu_tid']) == 0 or int(a['gpu_generation']) == 0 or
+            any(int(a[k]) != int(b[k]) for k in ('gpu_tid', 'gpu_generation', 'frequency'))):
+        raise ValueError('cambió el trabajador o el reloj')
+    user = int(b['gpu_user_100ns']) - int(a['gpu_user_100ns'])
+    kernel = int(b['gpu_kernel_100ns']) - int(a['gpu_kernel_100ns'])
+    if min(user, kernel) < 0 or int(b['ticks']) <= int(a['ticks']):
+        raise ValueError('los contadores retrocedieron o el intervalo está vacío')
+    hz = int(b['frequency'])
+    delay = [(int(s['gpu_sample_end_ticks']) - int(s['ticks'])) * 1e3 / hz for s in samples]
+    return (f"CPU del hilo GPU {b['gpu_tid']} (generación {b['gpu_generation']}): "
+            f"{(user + kernel) / 1e4:.2f} ms en total, {user / 1e4:.2f} de usuario y "
+            f"{kernel / 1e4:.2f} de kernel. Las lecturas terminaron {delay[0]:.3f} y "
+            f"{delay[1]:.3f} ms después de sus marcas QPC. Windows expresa el tiempo de CPU "
+            "en unidades de 100 ns y puede actualizar los contadores con menor frecuencia.")
+
+
 def analyze(trial, requested_frame):
     start, stop, *_ = map(float, (trial / 'ventana.txt').read_text().split())
+    presents = rows(trial / 'presentaciones.csv')
     frames = [(int(row['frame']), int(row['ticks']) / int(row['frequency']))
-              for row in rows(trial / 'presentaciones.csv') if row.get('frequency')]
+              for row in presents if row.get('frequency')]
     gaps = [(b - a, nb, a, b) for (na, a), (nb, b) in zip(frames, frames[1:])
             if nb == na + 1 and ((requested_frame is None and start <= a < b <= stop)
                                  or nb == requested_frame)]
@@ -31,6 +65,12 @@ def analyze(trial, requested_frame):
     duration, frame, begin, end = max(gaps)
     print(f'Fotogramas {frame - 1} a {frame}: {duration * 1000:.2f} ms; '
           f'QPC {begin:.7f} a {end:.7f}; inicio relativo a Shred {begin - start:+.3f} s')
+    cpu_path = trial / 'presentaciones-cpu.csv'
+    if cpu_path.is_file():
+        try:
+            print(gpu_cpu_interval(cpu_path, presents, frame))
+        except (KeyError, TypeError, ValueError) as error:
+            print(f'CPU del hilo GPU sin dato válido: {error}')
     for filename in ('disco.csv', 'paginacion.csv'):
         path = trial / filename
         if not path.is_file():

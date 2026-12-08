@@ -19,6 +19,32 @@ namespace Common::Sampler {
 // then the hottest functions of each thread are printed ([sample]). Without KYTY_SAMPLE,
 // registering does nothing.
 void RegisterCurrentThread(const char* name);
+
+// KYTY_PRESENT_THREAD_CPU=1 records the main GPU worker's cumulative Windows CPU times
+// alongside KYTY_PRESENT_TIMES_FILE. Only this worker's lifetime is eligible for sampling.
+bool FrameCpuEnabled();
+class FrameCpuWorker {
+public:
+	explicit FrameCpuWorker(bool main_gpu_worker);
+	~FrameCpuWorker();
+	FrameCpuWorker(const FrameCpuWorker&) = delete;
+	FrameCpuWorker& operator=(const FrameCpuWorker&) = delete;
+
+private:
+	uint64_t m_generation = 0;
+};
+
+struct FrameCpuSample {
+	uint32_t tid = 0;
+	uint64_t generation = 0;
+	uint64_t user_100ns = 0;
+	uint64_t kernel_100ns = 0;
+	uint64_t begin_ticks = 0;
+	uint64_t end_ticks = 0;
+	const char* status = "no_worker";
+	uint32_t error = 0;
+};
+FrameCpuSample ReadFrameCpu(uint64_t frame_ticks, uint64_t frequency);
 // A guest thread (KYTY_SAMPLE_GUEST=1), with its guest stack [stack_low, stack_high): samples
 // taken while it is inside the emulator (an HLE call, a wait) are unwound within that stack, so
 // [sample-guest] can say what each busy guest thread waits in.
