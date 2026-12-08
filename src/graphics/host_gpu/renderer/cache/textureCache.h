@@ -107,6 +107,7 @@ public:
 	void RunGarbageCollector();
 	// Check at a recording boundary, before acquiring handles for the next draw or dispatch.
 	void ReleaseRetiredImages();
+	void ReportTextureChangeStats(bool final = false);
 	// The guest no longer refers to this bindless image from any heap entry (it replaced or
 	// cleared them): free it once no draw has used it for a few frames (engine method).
 	void ReleaseDroppedByGuest(ImageId id);
@@ -215,6 +216,7 @@ public:
 private:
 	enum class TransferDirection { Upload, Download };
 	struct TextureTransfer;
+	struct TextureChangeStats;
 	struct ImageDownload;
 
 	struct MetaDataInfo {
@@ -362,6 +364,7 @@ private:
 	std::map<uint64_t, MetaDataInfo>                  m_surface_metas;
 	uint64_t                                          m_total_used_memory  = 0;
 	std::atomic<uint64_t>                             m_retired_memory     = 0;
+	std::unique_ptr<TextureChangeStats>               m_texture_change_stats;
 	uint64_t                                          m_trigger_gc_memory  = 0;
 	std::atomic<uint64_t>                             m_pressure_gc_memory = 1536ull * 1024 * 1024;
 	// The thresholds as configured; the ones above come down from them while memory is short

@@ -355,6 +355,20 @@ static uint64_t CacheCapBytes(const char* name, uint64_t budget) {
 	return mib == 0 ? UINT64_MAX : mib << 20u;
 }
 
+// Cumulative per-cache counters for KYTY_TEXTURE_CHANGE_STATS. Readers can difference
+// consecutive rows using the same monotonic clock as the external scene markers.
+struct TextureCache::TextureChangeStats {
+	std::mutex mutex;
+	uint64_t last_report = 0;
+	uint64_t expansions = 0;
+	uint64_t partial_selected = 0;
+	uint64_t partial_uploads = 0;
+	uint64_t partial_source_bytes = 0;
+	uint64_t waits = 0;
+	uint64_t wait_debt_bytes = 0;
+	uint64_t wait_ticks = 0;
+};
+
 TextureCache::TextureCache(GraphicContext& graphics, CommandScheduler& scheduler,
                            PageManager& page_manager, BufferCache& buffer_cache)
     : m_graphics(graphics), m_scheduler(scheduler), m_page_manager(page_manager),
@@ -362,6 +376,9 @@ TextureCache::TextureCache(GraphicContext& graphics, CommandScheduler& scheduler
       m_tiler(graphics, scheduler, buffer_cache.GetUtilityBuffer(MemoryUsage::Stream)),
       m_buffer_cache(buffer_cache),
       m_readback_linear_images(Config::ReadbackLinearImagesEnabled()) {
+	if (const char* value = std::getenv("KYTY_TEXTURE_CHANGE_STATS"); value && std::strcmp(value, "1") == 0) {
+		m_texture_change_stats = std::make_unique<TextureChangeStats>();
+	}
 	if (m_graphics.CanReportMemoryUsage()) {
 		constexpr int64_t GiB = 1024ll * 1024 * 1024;
 		const auto        budget =
@@ -386,6 +403,7 @@ TextureCache::TextureCache(GraphicContext& graphics, CommandScheduler& scheduler
 }
 
 TextureCache::~TextureCache() {
+	ReportTextureChangeStats(true);
 	m_slot_images.ForEach([&](ImageId id, const Image& image) {
 		if (image.registered) {
 			UnregisterImage(id);
@@ -1391,7 +1409,13 @@ ImageId TextureCache::ExpandImage(const ImageInfo& info, ImageId source_id) {
 		source.binding.needs_rebind = true;
 	}
 	const auto& expanded = m_slot_images[expanded_id];
-	if (auto range = NewArrayLayers(source, expanded)) {
+	const auto range = NewArrayLayers(source, expanded);
+	if (auto* stats = m_texture_change_stats.get()) {
+		std::lock_guard lock(stats->mutex);
+		stats->expansions++;
+		stats->partial_selected += range.has_value();
+	}
+	if (range) {
 		InitializeImage(expanded_id, *range, source.info.resources.layers);
 	} else {
 		InitializeImage(expanded_id, expanded.info);
@@ -1531,6 +1555,13 @@ void TextureCache::UploadImage(Image& image, const ImageInfo& range, uint32_t fi
 			copy.bufferOffset += linear.offset;
 		}
 		destination.Upload(copies, linear.buffer, linear.offset, linear.size);
+		// A nonzero first layer denotes the new slices of a growing guest array.
+		if (first_layer != 0 && m_texture_change_stats) {
+			auto& stats = *m_texture_change_stats;
+			std::lock_guard lock(stats.mutex);
+			stats.partial_uploads++;
+			stats.partial_source_bytes += range.data.size;
+		}
 		Timeline::Mark("tex-upload", range.data.address, range.data.size);
 		if (m_refault_grace_active && image.registered && !image.depth_id && !image.bindless_pinned &&
 		    image.backing.allocation != nullptr &&
@@ -3095,9 +3126,41 @@ void TextureCache::ReleaseDroppedByGuest(ImageId id) {
 }
 
 void TextureCache::ReleaseRetiredImages() {
-	if (m_retired_memory.load(std::memory_order_relaxed) > PressureThreshold() / RetiredPressureShare) {
+	const auto debt = m_retired_memory.load(std::memory_order_relaxed);
+	if (debt > PressureThreshold() / RetiredPressureShare) {
+		const auto start = m_texture_change_stats ? Common::Timer::QueryPerformanceCounter() : 0;
 		(KYTY_SUBMIT_REASON(), m_scheduler.Finish());
+		if (auto* stats = m_texture_change_stats.get()) {
+			const auto elapsed = Common::Timer::QueryPerformanceCounter() - start;
+			std::lock_guard lock(stats->mutex);
+			stats->waits++;
+			stats->wait_debt_bytes += debt;
+			stats->wait_ticks += elapsed;
+		}
 	}
+}
+
+void TextureCache::ReportTextureChangeStats(bool final) {
+	auto* stats = m_texture_change_stats.get();
+	if (!stats) {
+		return;
+	}
+	static const auto frequency = Common::Timer::QueryPerformanceFrequency();
+	std::lock_guard lock(stats->mutex);
+	const auto now = Common::Timer::QueryPerformanceCounter();
+	if (!final && stats->last_report != 0 && now - stats->last_report < frequency) {
+		return;
+	}
+	stats->last_report = now;
+	std::fprintf(stderr,
+	             "[texture-changes] qpc_s=%.6f expansions=%" PRIu64 " partial_selected=%" PRIu64
+	             " partial_uploads=%" PRIu64 " partial_source_bytes=%" PRIu64 " retired_waits=%" PRIu64
+	             " wait_debt_bytes_sum=%" PRIu64 " wait_ms=%.3f pending_bytes=%" PRIu64
+	             " cache=%p final=%u\n",
+	             static_cast<double>(now) / frequency, stats->expansions, stats->partial_selected,
+	             stats->partial_uploads, stats->partial_source_bytes, stats->waits, stats->wait_debt_bytes,
+	             1000.0 * stats->wait_ticks / frequency, m_retired_memory.load(std::memory_order_relaxed),
+	             static_cast<void*>(this), static_cast<unsigned>(final));
 }
 
 void TextureCache::RunGarbageCollector() {

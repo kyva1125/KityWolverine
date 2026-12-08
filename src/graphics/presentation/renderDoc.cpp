@@ -318,6 +318,7 @@ static void ReportFloor() {
 }
 
 void RenderDocOnGuestFlip(RenderContext& renderer) {
+	renderer.GetTextureCache().ReportTextureChangeStats();
 	Common::Sampler::NoteGuestFrame(); // freeze recorder
 	// KYTY_HITCH_COST_MS (timeline.h): where the GPU thread spent a long frame.
 	if (CpuCost::Enabled()) {
