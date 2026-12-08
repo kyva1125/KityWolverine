@@ -19,6 +19,9 @@ from recorrido_canon_aa import ESTADOS_JUGABLES, _reconocer, _referencias
 
 ROOT = Path(__file__).resolve().parent.parent
 LECTOR = 'SCREEN READER / CIRCLE KEEP ENABLED'
+CONFIGURACION = 'INITIAL SETUP / NEW GAME / START A NEW GAME'
+SENALES_CONFIGURACION = ((32, 26, 151, 51), (26, 54, 156, 80), (507, 70, 586, 86),
+                         (731, 422, 796, 445))
 SENALES_LECTOR = (
     (258, 156, 348, 176),  # SCREEN READER
     (257, 191, 466, 211),  # The Screen Reader for this title is Enabled by default.
@@ -82,9 +85,26 @@ def _plantilla_lector():
     return tuple(_trazos(gris, box) for box in SENALES_LECTOR)
 
 
+@lru_cache(maxsize=1)
+def _plantilla_configuracion():
+    foto = ROOT / 'estabilidad-5-bin-a1ed545d8bb1-inicio-campana-20261208-083623/inicio-campana-revision-02.png'
+    if not foto.is_file():
+        return ()
+    with foto.open('rb') as stream:
+        if hashlib.file_digest(stream, 'sha256').hexdigest() != '158bb6acdf8c78f997391e31e5aed15ca23fe041195f0f51f13995a472f8d115':
+            return ()
+    with Image.open(foto) as im:
+        gris = im.convert('L').resize((800, 450))
+    return tuple(_trazos(gris, box) for box in SENALES_CONFIGURACION)
+
+
 def _pantalla_menu(im):
     rgb = im.convert('RGB').resize((800, 450))
     gris = rgb.convert('L')
+    configuracion = _plantilla_configuracion()
+    if configuracion and all(ref @ _trazos(gris, box) >= .94
+                             for ref, box in zip(configuracion, SENALES_CONFIGURACION)):
+        return CONFIGURACION
     lector = _plantilla_lector()
     if lector and all(ref @ _trazos(gris, box) >= .94 for ref, box in zip(lector, SENALES_LECTOR)):
         return LECTOR
@@ -179,6 +199,8 @@ def observar_inicio_campana(trial, captures, game_key, alive):
     fase, previo, anterior, consecutivos = 'titulo', None, None, 0
     hitos, ultima, textos = [], None, {'cabecera': '', 'pie': ''}
     postentrada = False
+    configuracion_aceptada = False
+    secuencia = []
     desconocida_desde = None
     muestra_pendiente = 0
     tomas_pendientes = 0
@@ -269,6 +291,52 @@ def observar_inicio_campana(trial, captures, game_key, alive):
             return True
         return False
 
+    def revisar_cinematica(muestras):
+        # El periodo ya transcurrió bajo observación pasiva. Su confirmación no envía teclas.
+        nonlocal primer_tramo
+        prefijo = f'inicio-campana-revision-{len(revisiones) + 1:02d}'
+        fotos = []
+        for i, (image, tick) in enumerate(muestras):
+            foto = trial / f'{prefijo}-muestra-{i + 1}.png'
+            image.save(foto)
+            with foto.open('rb') as f:
+                fotos.append({'imagen': foto.name, 'qpc_s': tick,
+                              'sha256': hashlib.file_digest(f, 'sha256').hexdigest()})
+        huella = hashlib.sha256(json.dumps(fotos, sort_keys=True).encode()).hexdigest()
+        plazo = min(limite, time.perf_counter() + 45)
+        solicitud = {'id': secrets.token_hex(12), 'motivo': 'intervalo_pasivo_tras_nueva_partida',
+                     'accion_disponible': 'CONFIRMAR_CINEMATICA', 'otra_accion_pasiva': 'SEGUIR_OBSERVANDO',
+                     'muestras': fotos, 'sha256': huella,
+                     'qpc_s': fotos[-1]['qpc_s'], 'vence_qpc_s': plazo,
+                     'respuesta': prefijo + '-respuesta.json',
+                     'criterio': 'Confirmar sólo una secuencia narrativa coherente en las tres imágenes. Ninguna acción envía teclas.'}
+        with (trial / (prefijo + '.json')).open('x', encoding='utf-8') as f:
+            json.dump(solicitud, f, ensure_ascii=False, indent=2)
+        registro = {**solicitud, 'estado': 'sin_confirmacion'}
+        revisiones.append(registro)
+        print('Revisión pasiva disponible:', trial / (prefijo + '.json'), flush=True)
+        respuesta = trial / solicitud['respuesta']
+        while time.perf_counter() < plazo and alive():
+            if respuesta.resolve() == respuesta and respuesta.is_file() and respuesta.stat().st_size <= 512:
+                try:
+                    decision = json.loads(respuesta.read_text(encoding='utf-8-sig'))
+                except (OSError, ValueError):
+                    decision = {}
+                if decision == {'id': solicitud['id'], 'sha256': huella, 'accion': 'SEGUIR_OBSERVANDO'}:
+                    registro['estado'] = 'continuar_observacion_sin_entrada'
+                    return False
+                if decision == {'id': solicitud['id'], 'sha256': huella, 'accion': 'CONFIRMAR_CINEMATICA'}:
+                    inicio, fin = fotos[0]['qpc_s'], fotos[-1]['qpc_s']
+                    primer_tramo = {'inicio_qpc_s': inicio, 'fin_qpc_s': fin,
+                                    'duracion_s': fin - inicio, 'origen': 'cinematica_inicial_verificada',
+                                    'entrada': 'pasiva', 'completo_30s': fin - inicio >= 30,
+                                    'tiempos': 'presentaciones.csv', 'capturas_activas': True,
+                                    'imagen_final': fotos[-1]['imagen'], 'muestras': fotos}
+                    registro['estado'] = 'cinematica_verificada_sin_entrada'
+                    return True
+            time.sleep(.2)
+        return False
+
     def medir_primer_tramo(origen):
         nonlocal ultima, previo, primer_tramo
         parked = trial / 'pausa-capturas-inicio-campana'
@@ -322,6 +390,22 @@ def observar_inicio_campana(trial, captures, game_key, alive):
         consecutivos = consecutivos + 1 if etiqueta == anterior else 1
         anterior = etiqueta
         if etiqueta is None:
+            if postentrada and configuracion_aceptada and not reanudo_cine:
+                # Las capturas llegan cada ~8 s. Cubrir inicio, punto intermedio y final
+                # conserva un intervalo medible aunque el subtítulo desaparezca entre fotos.
+                if secuencia and tick - secuencia[-1][1] > 27:
+                    secuencia = []
+                if not secuencia or tick - secuencia[-1][1] >= 15:
+                    secuencia.append((image, tick))
+                if len(secuencia) == 3:
+                    visibles = [np.asarray(im.convert('L').resize((120, 68))) for im, _ in secuencia]
+                    con_escena = sum(np.count_nonzero(im > 24) > im.size * .25 for im in visibles) >= 2
+                    cambia = any(not _misma_pantalla(secuencia[0][0], im) for im, _ in secuencia[1:])
+                    if con_escena and cambia:
+                        if revisar_cinematica(secuencia):
+                            return terminar('cinematica_inicial_verificada_visualmente')
+                        desconocida_desde = None
+                    secuencia = []
             if postentrada and tomas_pendientes < 3 and tick >= muestra_pendiente:
                 evidencia('IMAGEN TRAS ELEGIR NUEVA PARTIDA, PENDIENTE DE IDENTIFICAR', tick, image)
                 tomas_pendientes += 1
@@ -336,10 +420,20 @@ def observar_inicio_campana(trial, captures, game_key, alive):
                 if not revisar('pantalla_desconocida'):
                     return terminar('pantalla_desconocida')
             continue
+        secuencia = []
         desconocida_desde = None
         if consecutivos != 2:
             continue
         evidencia(etiqueta, tick, image)
+        if etiqueta == CONFIGURACION:
+            if configuracion_aceptada:
+                continue
+            if not revisar(etiqueta):
+                return terminar('configuracion_inicial_pendiente')
+            configuracion_aceptada = True
+            if fase == 'ranura':
+                postentrada = True
+            continue
         if etiqueta == LECTOR:
             if (postentrada or fase not in ('titulo', 'ranura')
                     or any(r['estado'] == 'CIRCULO_enviado' for r in revisiones) or not revisar(LECTOR)):
@@ -362,6 +456,8 @@ def observar_inicio_campana(trial, captures, game_key, alive):
             continue
         if fase == 'titulo' and etiqueta == 'PRESS X TO START':
             fase = 'ranura'
+            if configuracion_aceptada:
+                postentrada = True
         elif fase in ('titulo', 'ranura') and etiqueta == 'SELECT SAVE SLOT / NEW GAME 1 / EMPTY':
             postentrada, fase = True, 'nueva_partida'
         elif fase in ('ranura', 'nueva_partida') and etiqueta == 'NEW GAME / START GAME':
@@ -370,5 +466,5 @@ def observar_inicio_campana(trial, captures, game_key, alive):
             continue
         hitos[-1]['qpc_entrada_x'] = time.perf_counter()
         game_key('j')
-        cambio_antes_de = tick + 120
+        cambio_antes_de = tick + (190 if configuracion_aceptada and postentrada else 120)
     return terminar('tiempo_agotado')
