@@ -340,6 +340,8 @@ def monitor_resolution():
     for _ in range(300):
         log = experiment/'juego.log'
         if log.exists() and (experiment/'proceso.txt').exists() and '[module] eboot.bin at ' in log.read_text(errors='replace'):
+            if '--comparar-memo' in options:
+                subprocess.Popen([sys.executable, '-B', str(base/'ventanas_memo.py'), 'observar', str(experiment)])
             if '--medir-disco' in options:
                 monitor = [sys.executable, '-B', str(base/'disco.py'), str(experiment)]
                 if '--continuar-canon' in options:

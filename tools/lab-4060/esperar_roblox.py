@@ -67,7 +67,7 @@ if __name__ == '__main__':
     variants.add_argument('--coste-render', action='store_true')
     variants.add_argument('--coste-cpu', action='store_true')
     variants.add_argument('--colas-paralelas', action='store_true')
-    variants.add_argument('--memo-buffers', choices=('off', 'on', 'stats'))
+    variants.add_argument('--memo-buffers', choices=('off', 'on', 'stats', 'alternar'))
     variants.add_argument('--replay-indirecto', choices=('off', 'on'))
     variants.add_argument('--entrenar-pgo', action='store_true')
     variants.add_argument('--viewport', choices=('off', 'on', 'stats'))
@@ -191,7 +191,11 @@ if __name__ == '__main__':
         if options.replay_indirecto:
             command.extend(['KYTY_DRAW_PIPE=0', 'KYTY_ASYNC_THREAD=0',
                             'KYTY_INDIRECT_REPLAY=' + ('1' if options.replay_indirecto == 'on' else '0')])
-        if options.memo_buffers:
+        if options.memo_buffers == 'alternar':
+            command.extend(['--comparar-memo', 'KYTY_SYNC_TOGGLE=8', 'KYTY_SYNC_TOGGLE_MODE=obtainmemo',
+                            'KYTY_SYNC_TOGGLE_ORDER=abba', 'KYTY_HOT_PAGES=0', 'KYTY_OBTAIN_MEMO=0',
+                            'KYTY_OBTAIN_MEMO_STATS=0'])
+        elif options.memo_buffers:
             command.extend(['KYTY_SYNC_TOGGLE=0', 'KYTY_HOT_PAGES=0',
                             'KYTY_OBTAIN_MEMO=' + ('0' if options.memo_buffers == 'off' else '1'),
                             'KYTY_OBTAIN_MEMO_STATS=' + ('1' if options.memo_buffers == 'stats' else '0')])
@@ -242,6 +246,8 @@ if __name__ == '__main__':
             record(f'Entrenamiento completado. Perfil del recorrido en {profile}.')
             break
         subprocess.run([sys.executable,'-B',str(base/'medir.py'),str(trial)],check=True)
+        if options.memo_buffers == 'alternar':
+            subprocess.run([sys.executable, '-B', str(base/'ventanas_memo.py'), 'resumir', str(trial)], check=True)
         if options.continuar_canon:
             subprocess.run([sys.executable, '-B', str(base/'resumen_campana.py'), str(trial)], check=True)
         record(f'Medición completa. Resultado en {trial/"resultado.json"}.')
