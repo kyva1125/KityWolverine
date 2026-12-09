@@ -14,6 +14,8 @@ Se entrenó una compilación de Frank durante el recorrido de Back In Action. LL
 
 La primera ejecución del control PGO completó Shred a **16,70 FPS en 192 s** con 9 fotogramas en el peor segundo y 459,48 ms de pausa máxima. La traza terminó 3,61 s antes de la primera entrada de ataque durante el reinicio de Windows. La comparación del combate requiere ambos recorridos completos tras el reinicio.
 
+La compilación optimizada con PGO presentó **4713 fotogramas en 307,72 s (15,32 FPS)**, con 4 fotogramas en el peor segundo y 688,10 ms entre los dos fotogramas más separados. Se verificaron el aviso Shred al principio y Leap Attack al final. Shred dio 16,36 FPS y el primer ataque, 12,53. Ninguna ventana móvil de un segundo sostuvo 30 FPS. Durante la pausa de 688,10 ms el HDD registró 3,50 MiB de lecturas en 62 operaciones.
+
 ## Cambios de Kyty en Frank, 8 de diciembre de 2026
 
 Cuando crece un array de texturas compatible, Frank copia las capas existentes desde la imagen de Vulkan y sube desde memoria invitada sólo las capas nuevas. La copia conserva los cambios que hizo la GPU en las capas anteriores. El código comprueba el formato y la disposición de los mipmaps antes de usar esta ruta. Cuando añade un nivel de mipmap además de capas, utiliza la subida completa. [Propuesta original #2716](https://github.com/KytyPS5/KytyPS5/pull/2716)
