@@ -56,14 +56,14 @@ def resumir(trial):
     if not frames or any(b <= a for a, b in zip(frames, frames[1:])) or frames[0] > start or frames[-1] < end:
         raise ValueError('La traza de presentaciones debe cubrir todo Shred en orden')
     groups = []
-    totals = {mode: [0, 0, 0.0, 0.0] for mode in ('off', 'on')}
+    totals = {mode: [0, 0, 0.0, 0.0, 0, 0.0] for mode in ('off', 'on')}
     for i in range(0, len(edges) - 4, 4):
         chunk = edges[i:i+5]
         if chunk[-1][1] > end:
             break
         if chunk[0][0] < start or [x[3] for x in chunk] != ['off', 'on', 'on', 'off', 'off']:
             raise ValueError('Las marcas no forman un bloque OFF/ON/ON/OFF de Shred')
-        block = {mode: [0, 0, 0.0, 0.0] for mode in totals}
+        block = {mode: [0, 0, 0.0, 0.0, 0, 0.0] for mode in totals}
         for (a, b, flip, mode), (c, d, next_flip, _) in zip(chunk, chunk[1:]):
             if not (a <= b < c <= d and flip < next_flip):
                 raise ValueError('Hay marcas solapadas o flips fuera de orden')
@@ -71,8 +71,12 @@ def resumir(trial):
             # incluyen toda la incertidumbre de lectura del registro.
             count_min = bisect_left(frames, c) - bisect_left(frames, b)
             count_max = bisect_left(frames, d) - bisect_left(frames, a)
+            # Un segundo de margen en cada extremo separa la muestra interior
+            # de las presentaciones que ya estaban en cola al cambiar de modo.
+            inner_s = max(0.0, c-b-2)
+            inner_count = bisect_left(frames, c-1) - bisect_left(frames, b+1) if inner_s else 0
             for dest in (block[mode], totals[mode]):
-                for k, value in enumerate((count_min, count_max, c-b, d-a)):
+                for k, value in enumerate((count_min, count_max, c-b, d-a, inner_count, inner_s)):
                     dest[k] += value
         groups.append({k: limites(v) for k, v in block.items()})
     if not groups:
@@ -83,9 +87,11 @@ def resumir(trial):
 
 
 def limites(values):
-    low, high, short_s, long_s = values
+    low, high, short_s, long_s, inner_count, inner_s = values
     return {'fps_min': round(low/long_s, 4), 'fps_max': round(high/short_s, 4),
-            'segundos_min': round(short_s, 3), 'segundos_max': round(long_s, 3)}
+            'segundos_min': round(short_s, 3), 'segundos_max': round(long_s, 3),
+            'fps_interior': round(inner_count/inner_s, 4) if inner_s else None,
+            'segundos_interior': round(inner_s, 3)}
 
 
 if __name__ == '__main__':

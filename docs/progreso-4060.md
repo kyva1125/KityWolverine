@@ -2,6 +2,12 @@
 
 El objetivo es sostener **30 FPS renderizados por el juego desde el comienzo de la campaña hasta los créditos**. Las mediciones se hicieron en Windows con una RTX 4060 de 8 GB, un i5-14600KF y 32 GB de RAM. Los datos del juego siguieron en el HDD y las cachés precalentadas del emulador estaban en NVMe. La generación de fotogramas estuvo apagada.
 
+## Pruebas del 9 de diciembre de 2026
+
+Pasaron los tres controles Vulkan en la RTX 4060. El control de reutilización de búferes ejecutó `ObtainMemoHotPage`, registró el primer acierto en la quinta consulta y comprobó el contenido después de una escritura. El de crecimiento de texturas registró 196608 bytes en la subida parcial. El de imágenes retiradas registró cinco esperas y verificó la liberación de las asignaciones.
+
+Con el mismo ejecutable de Frank `62264ab2`, el segundo hilo de cómputo dio **13,36 FPS en los 192 s de Shred**. El peor segundo tuvo 8 fotogramas y la pausa máxima fue de 551,19 ms. El control del día anterior había dado 17,29 FPS, con 11 en el peor segundo y una pausa máxima de 377,17 ms. Tras pulsar cuadrado, Vulkan devolvió `ErrorDeviceLost` al enviar una operación de lectura y el juego salió. El rendimiento del recorrido completo quedó sin medir. Las 191 muestras de Shred marcaron 640 × 360 y la generación de fotogramas estuvo apagada. [Medición parcial](mediciones-4060-2026-12-09.csv)
+
 ## Cambios de Kyty en Frank, 8 de diciembre de 2026
 
 Cuando crece un array de texturas compatible, Frank copia las capas existentes desde la imagen de Vulkan y sube desde memoria invitada sólo las capas nuevas. La copia conserva los cambios que hizo la GPU en las capas anteriores. El código comprueba el formato y la disposición de los mipmaps antes de usar esta ruta. Cuando añade un nivel de mipmap además de capas, utiliza la subida completa. [Propuesta original #2716](https://github.com/KytyPS5/KytyPS5/pull/2716)

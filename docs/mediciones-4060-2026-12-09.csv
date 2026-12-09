@@ -1,0 +1,2 @@
+run,profile,section,seconds,frames,fps,min_rolling_1s_fps,p95_ms,p99_ms,max_ms,percent_rolling_1s_at_least_30,run_status
+estabilidad-5-bin-afc99bc18425-colas-paralelas-precarga-leap-continuo-20261209-084608,colas_paralelas,shred,192.0,2565,13.359,8.0,168.04,228.66,551.19,0.0,incomplete_device_lost_during_attack
