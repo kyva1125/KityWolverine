@@ -8,6 +8,10 @@ Pasaron los tres controles Vulkan en la RTX 4060. El control de reutilización d
 
 Con el mismo ejecutable de Frank `62264ab2`, el segundo hilo de cómputo dio **13,36 FPS en los 192 s de Shred**. El peor segundo tuvo 8 fotogramas y la pausa máxima fue de 551,19 ms. El control del día anterior había dado 17,29 FPS, con 11 en el peor segundo y una pausa máxima de 377,17 ms. Tras pulsar cuadrado, Vulkan devolvió `ErrorDeviceLost` al enviar una operación de lectura y el juego salió. El rendimiento del recorrido completo quedó sin medir. Las 191 muestras de Shred marcaron 640 × 360 y la generación de fotogramas estuvo apagada. [Medición parcial](mediciones-4060-2026-12-09.csv)
 
+Se probó la reutilización de búferes durante el mismo aviso de Shred. Con el ejecutable `ff14a411d5c3…` se alternó la opción cada 8 s en cinco bloques completos con orden apagado, encendido, encendido, apagado. Excluyendo el primer y el último segundo de cada ventana, el resultado fue **16,71 FPS apagada y 16,49 FPS encendida**. Cuatro de los cinco bloques favorecieron al control. Al incluir los extremos y considerar cuándo se observó cada cambio, las tasas quedaron entre 16,41 y 16,82 FPS apagada y entre 16,34 y 16,80 FPS encendida. Los intervalos se solapan.
+
+Se entrenó una compilación de Frank durante el recorrido de Back In Action. LLVM 21 verificó actividad en las cuatro unidades instrumentadas, correspondientes al intérprete de órdenes gráficas, la caché de búferes, la preparación de dibujos y la asociación de recursos. El perfil combinado tiene SHA-256 `5a96b7f548cca1e5f774204a767a476cdf6e8ae18dd8fa9c7ff0b979b71a8a75`. El ejecutable de control tiene SHA-256 `faa3248049e91ae2de4f0781cf81459c3ff740c621a212689a795f82640e1df6` y el optimizado `08cdeb8dc5e62e2aedc0008e4d38c42f09e209b48b3ae78beba1e035d764a122`. La comparación de juego utiliza estas dos copias sin contadores de entrenamiento.
+
 ## Cambios de Kyty en Frank, 8 de diciembre de 2026
 
 Cuando crece un array de texturas compatible, Frank copia las capas existentes desde la imagen de Vulkan y sube desde memoria invitada sólo las capas nuevas. La copia conserva los cambios que hizo la GPU en las capas anteriores. El código comprueba el formato y la disposición de los mipmaps antes de usar esta ruta. Cuando añade un nivel de mipmap además de capas, utiliza la subida completa. [Propuesta original #2716](https://github.com/KytyPS5/KytyPS5/pull/2716)
@@ -62,6 +66,8 @@ En la medición final la pausa más larga ocurrió al salir de Shred. De los 810
 - El primer arranque limpio de campaña llegó a la selección del lector de pantalla. El controlador privado ya reconoce la opción de conservarlo activo. La comprobación con imágenes archivadas pasó. Falta medir la primera escena de juego desde esa ranura vacía.
 
 ## Herramientas
+
+Para reproducir la optimización guiada por perfiles con la configuración Release local de Windows, `python tools/lab-4060/pgo.py check` comprueba la cadena de compilación. La etapa `train <nombre>` guarda el control y el entrenador en `_Build/bench-4060/pgo/<nombre>/manifest.json`. El controlador privado acepta `--binario-verificado <entrenador> <sha256> --entrenar-pgo --precarga-leap --sin-capturas-intermedias`. Después, `pgo.py optimize <nombre> --profile <ensayo>/back-in-action.profraw` verifica el ensayo, construye el optimizado y restaura las opciones habituales de compilación. [Herramienta](../tools/lab-4060/pgo.py)
 
 Desde la raíz del repositorio, `python tools/benchmark.py frametimes --help` muestra cómo analizar una traza. `python tools/lab-4060/verificar_viewport.py --check-mutants` comprueba la caché con un controlador simulado y requiere un compilador g++ compatible con C++20 y las cabeceras Vulkan del submódulo. Los scripts de medición y control están en [tools/lab-4060](../tools/lab-4060).
 
