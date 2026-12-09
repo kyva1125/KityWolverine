@@ -46,6 +46,7 @@
 #include <immintrin.h>
 #include <memory>
 #include <mutex>
+#include <optional>
 #include <set>
 #include <string>
 #include <thread>
@@ -3930,9 +3931,9 @@ bool BufferCache::SynchronizeBuffer(Buffer& buffer, uint64_t vaddr, uint64_t siz
 	// Timing every call cost ~2 % of the GPU thread (two performance-counter reads); SyncStats
 	// times the tracker walk only with KYTY_SYNC_STATS=1.
 	static const bool timed = std::getenv("KYTY_SYNC_STATS") != nullptr;
-	Common::Timer               walk_timer;
+	std::optional<Common::Timer> walk_timer;
 	if (timed) {
-		walk_timer.Start();
+		walk_timer.emplace().Start();
 	}
 	std::vector<vk::BufferCopy> copies;
 	uint64_t                    total_size = 0;
@@ -3964,7 +3965,7 @@ bool BufferCache::SynchronizeBuffer(Buffer& buffer, uint64_t vaddr, uint64_t siz
 		static std::array<PathStats, 4>   paths {};
 		static Common::Timer              window;
 		static bool                       started = false;
-		const double                      t       = walk_timer.GetTimeS();
+		const double                      t       = walk_timer->GetTimeS();
 		std::lock_guard                   lock(path_mutex);
 		if (!started) {
 			window.Start();
@@ -3992,7 +3993,7 @@ bool BufferCache::SynchronizeBuffer(Buffer& buffer, uint64_t vaddr, uint64_t siz
 			window.Start();
 		}
 	}
-	RecordSync(size, is_written, static_cast<bool>(source), timed ? walk_timer.GetTimeS() : 0.0);
+	RecordSync(size, is_written, static_cast<bool>(source), timed ? walk_timer->GetTimeS() : 0.0);
 	if (site != nullptr) {
 		site->ns.fetch_add(static_cast<uint64_t>(std::chrono::duration_cast<std::chrono::nanoseconds>(
 		                                             std::chrono::steady_clock::now() - site_start)
