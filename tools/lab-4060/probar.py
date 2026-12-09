@@ -129,19 +129,29 @@ def score(im,index):
  if index==2:return puntuacion_continuar(im)""")
 code = code.replace(old_threshold, '(UMBRAL_CONTINUAR if stage==2 else (.88 if stage>=3 else .78))')
 options = sys.argv[2:]
-if '--modo-rendimiento' in options:
+profile_option = next((option for option in options if option.startswith('--diagnostico-perfil=')), None)
+if profile_option:
+    from diagnostico_perfil import preparar_inventario, controlador_diagnostico
+    requested_profile = profile_option.split('=', 1)[1]
+    if requested_profile not in ('30', '60'):
+        raise ValueError('Se esperaba el perfil 30 o 60.')
+if '--modo-rendimiento' in options or profile_option:
     import _winapi
+    from diagnostico_perfil import argumentos_privados
     source_game = frank.parent/'PPSA03671-app0'
     private_game = experiment/'app0'
     private_game.mkdir()
     original = (source_game/'commandline.txt').read_bytes()
-    assert b'-perf_spec_ps5_' not in original
     settings_text = (source_game/'pkg_settings.set').read_text()
-    assert '--perf_spec_ps5_60 ' in settings_text and 'Shared.OverridePerfSpec = true' in settings_text
+    flag = '-perf_spec_ps5_' + (requested_profile if profile_option else '60')
+    assert '-'+flag+' ' in settings_text and 'Shared.OverridePerfSpec = true' in settings_text
+    if profile_option:
+        assert '# -dump-settings' in settings_text
+    private_arguments = argumentos_privados(original, requested_profile if profile_option else '60', bool(profile_option))
     for item in source_game.iterdir():
         destination = private_game/item.name
         if item.name == 'commandline.txt':
-            destination.write_bytes(original.rstrip(b'\r\n')+b'\r\n-perf_spec_ps5_60\r\n')
+            destination.write_bytes(private_arguments)
             assert not os.path.samefile(item, destination)
         elif item.is_dir():
             _winapi.CreateJunction(str(item), str(destination))
@@ -152,7 +162,7 @@ if '--modo-rendimiento' in options:
     assert code.count(game_arg) == 1
     code = code.replace(game_arg, "str(trial/'app0')")
     (experiment/'modo-rendimiento.txt').write_text(
-        'Argumento solicitado en la copia privada: -perf_spec_ps5_60\n'
+        'Argumento solicitado en la copia privada: '+flag+'\n'
         + 'SHA-256 del archivo de inicio original: '+hashlib.sha256(original).hexdigest()+'\n')
 settings = dict(item.split('=',1) for item in options if not item.startswith('--'))
 assert all(k.startswith('KYTY_') for k in settings)
@@ -309,6 +319,9 @@ setup = ""
 if '--perfil-jugador' in options:
     setup += "for diag in ('KYTY_PROFILE_SPARSE_BLOCKS', 'KYTY_LOG_PACKED_R8', 'KYTY_LOG_LARGE_UPLOADS'):\n environ.pop(diag, None)\n"
 setup += "environ.update("+repr(settings)+")\n"
+if profile_option:
+    code = controlador_diagnostico(code, base)
+    preparar_inventario(experiment, requested_profile)
 if '--inicio-campana' in options:
     import re
     prefix = code[:code.index('def patch(im,region):')]
@@ -353,7 +366,8 @@ def monitor_resolution():
             subprocess.run([sys.executable,'-B',str(base/'resolucion.py'),str(experiment)])
             break
         time.sleep(1)
-Thread(target=monitor_resolution,daemon=True).start()
+if not profile_option:
+    Thread(target=monitor_resolution,daemon=True).start()
 if settings.get('KYTY_CPU_COST') == '1':
     def mark_profile_offsets():
         log = experiment/'motor.log'
@@ -364,4 +378,10 @@ if settings.get('KYTY_CPU_COST') == '1':
                     marks.write(f'{time.perf_counter():.9f},{log.stat().st_size}\n')
                 time.sleep(.5)
     Thread(target=mark_profile_offsets,daemon=True).start()
-raise SystemExit(namespace['correr'](experiment,'Estabilidad'+sys.argv[1].replace('-','')))
+try:
+    status = namespace['correr'](experiment,'Estabilidad'+sys.argv[1].replace('-',''))
+finally:
+    if profile_option:
+        from diagnostico_perfil import finalizar
+        finalizar(experiment)
+raise SystemExit(status)

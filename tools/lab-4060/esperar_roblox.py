@@ -2,6 +2,7 @@
 from datetime import datetime
 from pathlib import Path
 import argparse
+import json
 import re
 import subprocess
 import sys
@@ -64,6 +65,8 @@ if __name__ == '__main__':
     variants.add_argument('--dma-enviado', action='store_true')
     variants.add_argument('--escala-288', action='store_true')
     variants.add_argument('--modo-rendimiento', action='store_true')
+    variants.add_argument('--diagnostico-perfil', type=int, choices=(30, 60),
+                          help='Solicita el perfil interno y un volcado privado sólo hasta el menú.')
     variants.add_argument('--coste-render', action='store_true')
     variants.add_argument('--coste-cpu', action='store_true')
     variants.add_argument('--colas-paralelas', action='store_true')
@@ -93,6 +96,8 @@ if __name__ == '__main__':
         parser.error('La continuación del cañón parte del final del recorrido continuo.')
     if options.inicio_campana and (options.precarga_leap or options.sin_capturas_intermedias or options.continuar_canon):
         parser.error('La partida nueva tiene su propio recorrido e imágenes del inicio.')
+    if options.diagnostico_perfil and (options.precarga_leap or options.sin_capturas_intermedias or options.continuar_canon):
+        parser.error('El diagnóstico del perfil termina antes de la partida.')
     if (options.coste_render or options.coste_cpu) and options.sin_capturas_intermedias:
         parser.error('El perfil de costes usa 16 s de Shred y la imagen de transición para iniciar la medición de GPU.')
     while True:
@@ -113,6 +118,8 @@ if __name__ == '__main__':
             prefix = 'escala288-'
         if options.modo_rendimiento:
             prefix = 'modo-rendimiento-'
+        if options.diagnostico_perfil:
+            prefix = f'diagnostico-perfil-{options.diagnostico_perfil}-'
         if options.coste_render:
             prefix = 'coste-render-'
         if options.coste_cpu:
@@ -166,6 +173,9 @@ if __name__ == '__main__':
             command.extend([f'KYTY_PGO_FILE={profile}', 'KYTY_PGO_DUMP_SECONDS=20'])
         if options.inicio_campana:
             command.append('--inicio-campana')
+        elif options.diagnostico_perfil:
+            command.remove('--medir-disco')
+            command.append(f'--diagnostico-perfil={options.diagnostico_perfil}')
         else:
             command.extend(['--probar-ataque','--combate-largo','--precarga-lanzador'])
         if options.fps:
@@ -223,6 +233,14 @@ if __name__ == '__main__':
             time.sleep(2)
         if interrupted:
             continue
+        if options.diagnostico_perfil:
+            summary = trial/'diagnostico-perfil.json'
+            if runner.returncode or not summary.is_file():
+                record(f'No se completó el diagnóstico del perfil en {trial.name}.')
+                raise SystemExit(1)
+            result = json.loads(summary.read_text(encoding='utf-8'))
+            record(f"Diagnóstico del perfil {options.diagnostico_perfil}: {result['estado']} ({result['fin']}). {summary}")
+            break
         if options.inicio_campana:
             summary = trial/'inicio-campana-resultado.json'
             if runner.returncode or not summary.is_file():
