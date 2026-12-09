@@ -12,6 +12,8 @@ Se probó la reutilización de búferes durante el mismo aviso de Shred. Con el 
 
 Se entrenó una compilación de Frank durante el recorrido de Back In Action. LLVM 21 verificó actividad en las cuatro unidades instrumentadas, correspondientes al intérprete de órdenes gráficas, la caché de búferes, la preparación de dibujos y la asociación de recursos. El perfil combinado tiene SHA-256 `5a96b7f548cca1e5f774204a767a476cdf6e8ae18dd8fa9c7ff0b979b71a8a75`. El ejecutable de control tiene SHA-256 `faa3248049e91ae2de4f0781cf81459c3ff740c621a212689a795f82640e1df6` y el optimizado `08cdeb8dc5e62e2aedc0008e4d38c42f09e209b48b3ae78beba1e035d764a122`. La comparación de juego utiliza estas dos copias sin contadores de entrenamiento.
 
+La primera ejecución del control PGO completó Shred a **16,70 FPS en 192 s** con 9 fotogramas en el peor segundo y 459,48 ms de pausa máxima. La traza terminó 3,61 s antes de la primera entrada de ataque durante el reinicio de Windows. La comparación del combate requiere ambos recorridos completos tras el reinicio.
+
 ## Cambios de Kyty en Frank, 8 de diciembre de 2026
 
 Cuando crece un array de texturas compatible, Frank copia las capas existentes desde la imagen de Vulkan y sube desde memoria invitada sólo las capas nuevas. La copia conserva los cambios que hizo la GPU en las capas anteriores. El código comprueba el formato y la disposición de los mipmaps antes de usar esta ruta. Cuando añade un nivel de mipmap además de capas, utiliza la subida completa. [Propuesta original #2716](https://github.com/KytyPS5/KytyPS5/pull/2716)
