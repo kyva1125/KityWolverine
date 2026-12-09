@@ -3659,6 +3659,15 @@ void RecordSync(uint64_t size, bool is_written, bool uploaded, double walk_s) {
 			Common::FloorStats::Add(floor.sync_ns, static_cast<uint64_t>(walk_s * 1e9));
 		}
 	}
+	// KYTY_SYNC_HISTOGRAM=0 skips the per-range size census. Explicit walk timing
+	// (KYTY_SYNC_STATS present) still needs the histogram to report its elapsed time.
+	static const bool histogram = [] {
+		const char* value = std::getenv("KYTY_SYNC_HISTOGRAM");
+		return value == nullptr || std::strcmp(value, "0") != 0 || std::getenv("KYTY_SYNC_STATS") != nullptr;
+	}();
+	if (!histogram) {
+		return;
+	}
 	auto& st = g_sync_stats;
 	st.calls++;
 	st.uploads += uploaded ? 1 : 0;
