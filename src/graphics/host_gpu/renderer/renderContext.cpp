@@ -768,11 +768,21 @@ void RenderContext::RunGarbageCollector() {
 	LogWatchedRereads(m_buffer_cache, GetGraphics().presented_frames.load(std::memory_order_relaxed));
 	if (m_fault_process_pending) {
 		m_fault_process_pending = false;
+		const CpuCost::Phase phase_("GC::FaultBuffer");
 		m_buffer_cache.ProcessFaultBuffer();
 	}
-	m_texture_cache.ProcessDownloadImages();
-	m_texture_cache.RunGarbageCollector();
-	m_buffer_cache.RunGarbageCollector();
+	{
+		const CpuCost::Phase phase_("GC::DownloadImages");
+		m_texture_cache.ProcessDownloadImages();
+	}
+	{
+		const CpuCost::Phase phase_("GC::Textures");
+		m_texture_cache.RunGarbageCollector();
+	}
+	{
+		const CpuCost::Phase phase_("GC::Buffers");
+		m_buffer_cache.RunGarbageCollector();
+	}
 	// v386 [mem-census] every 10 s (KYTY_MEM_CENSUS=0 turns it off): who holds the video memory, to
 	// find what fills the card over a long session (fps fell to ~6 at ~20 min with 22 GB of 24 in use).
 	static const bool census = [] {

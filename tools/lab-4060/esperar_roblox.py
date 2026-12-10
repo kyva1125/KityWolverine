@@ -74,6 +74,8 @@ if __name__ == '__main__':
                           help='Activa o desactiva el histograma de sincronización de búferes.')
     variants.add_argument('--memo-buffers', choices=('off', 'on', 'stats', 'alternar'))
     variants.add_argument('--replay-indirecto', choices=('off', 'on'))
+    variants.add_argument('--draw-pipe', choices=('off', 'on'),
+                          help='Ejecuta los dibujos directos en un segundo hilo (KYTY_DRAW_PIPE).')
     variants.add_argument('--alternar', metavar='MODO',
                           help='Alterna un modo de KYTY_SYNC_TOGGLE_MODE cada 8 s en Shred (orden abba).')
     variants.add_argument('--entrenar-pgo', action='store_true')
@@ -83,6 +85,8 @@ if __name__ == '__main__':
     binaries = parser.add_mutually_exclusive_group()
     binaries.add_argument('--binario-local', choices=('anterior', 'actual', 'sin-reloj'))
     binaries.add_argument('--binario-verificado', nargs=2, metavar=('EXE', 'SHA256'))
+    parser.add_argument('--env', action='append', default=[], metavar='KYTY_VAR=VALOR',
+                        help='Variable adicional del emulador; se puede repetir.')
     parser.add_argument('--sin-capturas-intermedias', action='store_true')
     parser.add_argument('--continuar-canon', action='store_true')
     options = parser.parse_args()
@@ -138,6 +142,8 @@ if __name__ == '__main__':
             prefix = f'replay-indirecto-{options.replay_indirecto}-'
         if options.alternar:
             prefix = f'alternar-{options.alternar}-'
+        if options.draw_pipe:
+            prefix = f'draw-pipe-{options.draw_pipe}-'
         if options.entrenar_pgo:
             prefix = 'entrenamiento-pgo-'
         if options.viewport:
@@ -160,7 +166,7 @@ if __name__ == '__main__':
         build = '--build-local' if options.fps or options.diagnostico or options.binario_local or options.viewport else '--build-4060'
         if options.binario_local == 'anterior':
             build = '--build-control-local'
-        elif not options.binario_local and (options.memo_buffers or options.replay_indirecto or options.alternar
+        elif not options.binario_local and (options.memo_buffers or options.replay_indirecto or options.alternar or options.draw_pipe
                                             or options.entrenar_pgo or options.histograma_sync):
             build = '--build-local'
         elif options.binario_local == 'sin-reloj':
@@ -212,6 +218,12 @@ if __name__ == '__main__':
         if options.replay_indirecto:
             command.extend(['KYTY_DRAW_PIPE=0', 'KYTY_ASYNC_THREAD=0',
                             'KYTY_INDIRECT_REPLAY=' + ('1' if options.replay_indirecto == 'on' else '0')])
+        for extra in options.env:
+            if not re.fullmatch(r'KYTY_[A-Z0-9_]+=[^\s]*', extra):
+                raise SystemExit(f'Variable no válida: {extra}')
+            command.append(extra)
+        if options.draw_pipe:
+            command.append('KYTY_DRAW_PIPE=' + ('1' if options.draw_pipe == 'on' else '0'))
         if options.alternar:
             command.extend(['--comparar-memo', 'KYTY_SYNC_TOGGLE=8', f'KYTY_SYNC_TOGGLE_MODE={options.alternar}',
                             'KYTY_SYNC_TOGGLE_ORDER=abba'])
