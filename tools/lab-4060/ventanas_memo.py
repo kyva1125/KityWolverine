@@ -1,4 +1,4 @@
-"""Compara la memoización de búferes en ventanas OFF/ON/ON/OFF del mismo Shred."""
+"""Compara un modo del alternador en ventanas OFF/ON/ON/OFF del mismo Shred."""
 from bisect import bisect_left
 import csv
 import json

@@ -74,6 +74,8 @@ if __name__ == '__main__':
                           help='Activa o desactiva el histograma de sincronización de búferes.')
     variants.add_argument('--memo-buffers', choices=('off', 'on', 'stats', 'alternar'))
     variants.add_argument('--replay-indirecto', choices=('off', 'on'))
+    variants.add_argument('--alternar', metavar='MODO',
+                          help='Alterna un modo de KYTY_SYNC_TOGGLE_MODE cada 8 s en Shred (orden abba).')
     variants.add_argument('--entrenar-pgo', action='store_true')
     variants.add_argument('--viewport', choices=('off', 'on', 'stats'))
     variants.add_argument('--tirones-shred', action='store_true')
@@ -134,6 +136,8 @@ if __name__ == '__main__':
             prefix = f'histograma-sync-{options.histograma_sync}-'
         if options.replay_indirecto:
             prefix = f'replay-indirecto-{options.replay_indirecto}-'
+        if options.alternar:
+            prefix = f'alternar-{options.alternar}-'
         if options.entrenar_pgo:
             prefix = 'entrenamiento-pgo-'
         if options.viewport:
@@ -156,7 +160,7 @@ if __name__ == '__main__':
         build = '--build-local' if options.fps or options.diagnostico or options.binario_local or options.viewport else '--build-4060'
         if options.binario_local == 'anterior':
             build = '--build-control-local'
-        elif not options.binario_local and (options.memo_buffers or options.replay_indirecto
+        elif not options.binario_local and (options.memo_buffers or options.replay_indirecto or options.alternar
                                             or options.entrenar_pgo or options.histograma_sync):
             build = '--build-local'
         elif options.binario_local == 'sin-reloj':
@@ -208,6 +212,9 @@ if __name__ == '__main__':
         if options.replay_indirecto:
             command.extend(['KYTY_DRAW_PIPE=0', 'KYTY_ASYNC_THREAD=0',
                             'KYTY_INDIRECT_REPLAY=' + ('1' if options.replay_indirecto == 'on' else '0')])
+        if options.alternar:
+            command.extend(['--comparar-memo', 'KYTY_SYNC_TOGGLE=8', f'KYTY_SYNC_TOGGLE_MODE={options.alternar}',
+                            'KYTY_SYNC_TOGGLE_ORDER=abba'])
         if options.memo_buffers == 'alternar':
             command.extend(['--comparar-memo', 'KYTY_SYNC_TOGGLE=8', 'KYTY_SYNC_TOGGLE_MODE=obtainmemo',
                             'KYTY_SYNC_TOGGLE_ORDER=abba', 'KYTY_HOT_PAGES=0', 'KYTY_OBTAIN_MEMO=0',
@@ -271,7 +278,7 @@ if __name__ == '__main__':
             record(f'Entrenamiento completado. Perfil del recorrido en {profile}.')
             break
         subprocess.run([sys.executable,'-B',str(base/'medir.py'),str(trial)],check=True)
-        if options.memo_buffers == 'alternar':
+        if options.memo_buffers == 'alternar' or options.alternar:
             subprocess.run([sys.executable, '-B', str(base/'ventanas_memo.py'), 'resumir', str(trial)], check=True)
         if options.continuar_canon:
             subprocess.run([sys.executable, '-B', str(base/'resumen_campana.py'), str(trial)], check=True)
