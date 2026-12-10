@@ -7046,7 +7046,24 @@ void BufferCache::RunGarbageCollector() {
 	m_gc_stats.aggressive += aggressive ? 1 : 0;
 	// Ages in frames, as in the texture cache: a buffer used this frame or the last is
 	// never a candidate, whatever the submission count.
-	const uint64_t age        = std::min<uint64_t>(aggressive ? 2 : 4, clock);
+	// KYTY_BUFFER_GC_AGE_FRAMES=<n>: a buffer must be unused for n frames before the collector
+	// deletes it. Under a device shortfall the trigger falls below the bytes the collector can
+	// never free (Wolverine: one 2.7 GiB buffer against a ~1.8 GiB trigger), so every run deleted
+	// each small buffer two frames old and the game created ~1000 a second again.
+	// KYTY_BUFFER_GC_AGE_TOGGLE=1 applies it only in the sync toggle's on windows (A/B in a scene,
+	// with a mode that changes nothing else).
+	static const uint64_t min_age_frames = [] {
+		const char* value = std::getenv("KYTY_BUFFER_GC_AGE_FRAMES");
+		return value != nullptr ? static_cast<uint64_t>(std::strtoull(value, nullptr, 10)) : uint64_t {0};
+	}();
+	static const bool min_age_toggled = [] {
+		const char* value = std::getenv("KYTY_BUFFER_GC_AGE_TOGGLE");
+		return value != nullptr && value[0] == '1';
+	}();
+	const bool     min_age_on = min_age_frames != 0 &&
+	                        (!min_age_toggled || SyncToggle::State().load(std::memory_order_relaxed));
+	const uint64_t age        = std::min<uint64_t>(
+        std::max<uint64_t>(aggressive ? 2 : 4, min_age_on ? min_age_frames : 0), clock);
 	const size_t   limit      = aggressive ? 64 : 32;
 
 	std::vector<BufferId> dirty_buffers;
