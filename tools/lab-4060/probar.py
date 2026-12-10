@@ -200,6 +200,14 @@ if '--escala-media' in options or '--escala-baja' in options:
             'off': struct.pack('<II',width,height).hex().upper(),
             'on': struct.pack('<II',target,target*9//16).hex().upper()
         })
+    if '--salida-720' in options:
+        # The game's output target (and every pass sized to it) at 1280x720 instead of 1920x1080.
+        output = profile['mods'][1]
+        assert [m['offset'] for m in output['memory']] == ['03B0D28D', '03B0D2C7', '03B0D2CD']
+        output['name'] = 'Output at 1280x720 (was 3840x2160)'
+        output['memory'][0]['on'] = struct.pack('<II', 1280, 720).hex().upper()
+        output['memory'][1]['on'] = struct.pack('<I', 1280).hex().upper()
+        output['memory'][2]['on'] = struct.pack('<I', 720).hex().upper()
     new_patch = experiment/'resolucion-interna.json'
     new_patch.write_text(json.dumps(profile,indent=2)+'\n',encoding='utf-8')
     pattern = "str(root/'KityWolverine/docs/patches/PPSA03671_01.001.005_performance.json')"

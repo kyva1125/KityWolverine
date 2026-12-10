@@ -88,6 +88,8 @@ if __name__ == '__main__':
     parser.add_argument('--env', action='append', default=[], metavar='KYTY_VAR=VALOR',
                         help='Variable adicional del emulador; se puede repetir.')
     parser.add_argument('--sin-capturas-intermedias', action='store_true')
+    parser.add_argument('--salida-720', action='store_true',
+                        help='Salida del juego a 1280x720 en lugar de 1920x1080, con la escala interna de siempre.')
     parser.add_argument('--continuar-canon', action='store_true')
     options = parser.parse_args()
     if options.binario_verificado:
@@ -160,6 +162,8 @@ if __name__ == '__main__':
             prefix = 'precarga-leap-' if prefix == 'despues-roblox-' else prefix + 'precarga-leap-'
         if options.sin_capturas_intermedias:
             prefix += 'continuo-'
+        if options.salida_720:
+            prefix += 'salida720-'
         name = prefix+datetime.now().strftime('%Y%m%d-%H%M%S')
         trial = runtime/('estabilidad-5-'+name)
         record(f'GPU disponible. Iniciando {name}.')
@@ -246,6 +250,8 @@ if __name__ == '__main__':
                             'KYTY_GPU_TIMING_TRIGGER_FILE='+str(trial/'ataque-ventana.txt')])
         if options.sin_capturas_intermedias:
             command.append('--sin-capturas-intermedias')
+        if options.salida_720:
+            command.append('--salida-720')
         if options.continuar_canon:
             command.append('--continuar-canon')
         runner = subprocess.Popen(command)
