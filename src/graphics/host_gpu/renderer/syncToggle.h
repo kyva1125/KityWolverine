@@ -208,6 +208,13 @@ inline std::atomic<bool>& State() {
 	return on;
 }
 
+// Set once the toggle starts counting windows (at once, or when KYTY_SYNC_TOGGLE_TRIGGER_FILE
+// appears): features may switch on for good from that moment (KYTY_BUFFER_GC_AGE_TOGGLE=2).
+inline std::atomic<bool>& Armed() {
+	static std::atomic<bool> armed {false};
+	return armed;
+}
+
 // KYTY_PROTECT_DEFER=1 (or the toggle mode "protectdefer", v368): the GPU thread's GPU-ownership
 // protection changes go through the helper's queue as with "helper", but no helper thread applies
 // them: they wait in the queue, adjacent ones merged, until the next drain (before every
@@ -274,6 +281,7 @@ inline void AtFlip(uint64_t flip) {
 		start = now;
 		just_armed = true;
 	}
+	Armed().store(true, std::memory_order_relaxed);
 	const auto seconds = std::chrono::duration_cast<std::chrono::seconds>(now - start).count();
 	const auto window = static_cast<uint64_t>(seconds) / period;
 	static const bool balanced = [] {

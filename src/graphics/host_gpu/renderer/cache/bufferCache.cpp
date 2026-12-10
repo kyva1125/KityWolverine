@@ -7056,12 +7056,16 @@ void BufferCache::RunGarbageCollector() {
 		const char* value = std::getenv("KYTY_BUFFER_GC_AGE_FRAMES");
 		return value != nullptr ? static_cast<uint64_t>(std::strtoull(value, nullptr, 10)) : uint64_t {0};
 	}();
-	static const bool min_age_toggled = [] {
+	// =2: from the moment the toggle is armed on (the scene observer's trigger), for good.
+	static const int min_age_toggled = [] {
 		const char* value = std::getenv("KYTY_BUFFER_GC_AGE_TOGGLE");
-		return value != nullptr && value[0] == '1';
+		return value != nullptr && (value[0] == '1' || value[0] == '2') ? value[0] - '0' : 0;
 	}();
-	const bool     min_age_on = min_age_frames != 0 &&
-	                        (!min_age_toggled || SyncToggle::State().load(std::memory_order_relaxed));
+	const bool     min_age_on =
+	    min_age_frames != 0 &&
+	    (min_age_toggled == 0 ||
+	     (min_age_toggled == 1 ? SyncToggle::State().load(std::memory_order_relaxed)
+	                           : SyncToggle::Armed().load(std::memory_order_relaxed)));
 	const uint64_t age        = std::min<uint64_t>(
         std::max<uint64_t>(aggressive ? 2 : 4, min_age_on ? min_age_frames : 0), clock);
 	const size_t   limit      = aggressive ? 64 : 32;
