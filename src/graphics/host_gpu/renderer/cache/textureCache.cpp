@@ -2382,10 +2382,36 @@ vk::ImageView TextureCache::FindTexture(ImageId id, const ImageDesc& desc) {
 	// v438zr (KYTY_TEX_SPARSE=2): the levels this view can reach get memory before the refresh
 	// below uploads them: from its base level plus the whole part of its minimum LOD, or all of
 	// them for a view that is read without filtering.
+	// KYTY_TEX_DROP_MIPS=<n> (off by default; trades sharpness for video memory): a filtered view
+	// of a sparse texture at least KYTY_TEX_DROP_MIPS_MIN texels wide or high (default 512) never
+	// reaches below level n of its chain, so those levels never get memory: each level dropped
+	// keeps about a quarter of the texture's memory. Its size, levels and coordinates are unchanged.
+	static const uint32_t drop_mips = [] {
+		const char* value = std::getenv("KYTY_TEX_DROP_MIPS");
+		return value != nullptr ? std::min<uint32_t>(static_cast<uint32_t>(std::strtoul(value, nullptr, 10)), 4u) : 0u;
+	}();
+	static const uint32_t drop_mips_min = [] {
+		const char* value = std::getenv("KYTY_TEX_DROP_MIPS_MIN");
+		return value != nullptr ? static_cast<uint32_t>(std::strtoul(value, nullptr, 10)) : 512u;
+	}();
+	const ImageViewInfo* view_info = &desc.view_info;
+	ImageViewInfo        dropped_view;
+	if (drop_mips != 0 && image.sparse.sparse && desc.type == BindingType::Texture && !desc.whole_chain &&
+	    std::max(image.info.extent.width, image.info.extent.height) >= drop_mips_min &&
+	    desc.view_info.level_count > 1) {
+		const uint32_t last  = desc.view_info.base_level + desc.view_info.level_count - 1;
+		const uint32_t floor = std::min({drop_mips, last, image.sparse.tail_first});
+		const uint32_t reach = desc.view_info.base_level + (desc.view_info.min_lod >> 8u);
+		if (reach < floor) {
+			dropped_view         = desc.view_info;
+			dropped_view.min_lod = (floor - desc.view_info.base_level) << 8u;
+			view_info            = &dropped_view;
+		}
+	}
 	if (image.sparse.sparse) {
 		const auto reach = desc.whole_chain || desc.type == BindingType::Storage
 		                       ? 0u
-		                       : desc.view_info.base_level + (desc.view_info.min_lod >> 8u);
+		                       : view_info->base_level + (view_info->min_lod >> 8u);
 		(void)image.EnsureSparseLevels(reach);
 	}
 	if (!image.info.data.Empty()) {
@@ -2414,7 +2440,7 @@ vk::ImageView TextureCache::FindTexture(ImageId id, const ImageDesc& desc) {
 			break;
 		default: EXIT("TextureCache: invalid texture binding\n");
 	}
-	return image.FindView(desc.view_info);
+	return image.FindView(*view_info);
 }
 
 vk::ImageView TextureCache::FindRenderTarget(ImageId id, const ImageDesc& desc) {
