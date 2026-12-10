@@ -3310,6 +3310,26 @@ void TextureCache::RunGarbageCollector() {
 	if (m_eviction_interval.Defer(clock, m_total_used_memory, "images")) {
 		return;
 	}
+	// KYTY_TEX_GC_EMPTY_BACKOFF=1: once a pass freed and queued nothing, the next look is in the
+	// next frame. Under a shortfall the cache stays over its marks with almost every image pinned
+	// or skipped, and each of the ~850 submissions a second walked up to 4 096 candidates to free
+	// none (Wolverine's fight: "gc freed 0 / 0 MB", 2-90 ms/s on the GPU thread).
+	// KYTY_TEX_GC_EMPTY_BACKOFF_TOGGLE=1: only in the sync toggle's on windows.
+	static const bool empty_backoff = [] {
+		const char* value = std::getenv("KYTY_TEX_GC_EMPTY_BACKOFF");
+		return value != nullptr && value[0] == '1';
+	}();
+	static const bool empty_backoff_toggled = [] {
+		const char* value = std::getenv("KYTY_TEX_GC_EMPTY_BACKOFF_TOGGLE");
+		return value != nullptr && value[0] == '1';
+	}();
+	const bool backoff_on =
+	    empty_backoff && (!empty_backoff_toggled || SyncToggle::State().load(std::memory_order_relaxed));
+	if (backoff_on && m_gc_empty_frame == clock) {
+		return;
+	}
+	const auto freed_before   = g_gc_skip.freed;
+	const auto pending_before = m_pending_evictions.size();
 	if (m_trim_only) {
 		g_gc_trim_runs++; // v392: passes that looked for images, not every submission past the mark
 	}
@@ -3522,6 +3542,9 @@ void TextureCache::RunGarbageCollector() {
 	collect(false);
 	if (CollectableMemory() >= m_critical_gc_memory) {
 		collect(true);
+	}
+	if (g_gc_skip.freed == freed_before && m_pending_evictions.size() == pending_before) {
+		m_gc_empty_frame = clock;
 	}
 	if (m_trim_only && m_trim_freed_bytes_run == 0 && m_gc_freed_bytes_frame == 0) {
 		m_trim_backoff_until = now_steady + std::chrono::seconds(2);

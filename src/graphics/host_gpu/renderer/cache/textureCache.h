@@ -393,6 +393,8 @@ private:
 	uint64_t         m_gc_tick                = 0;
 	// Evictions are budgeted per frame, not per collector run: see RunGarbageCollector.
 	uint64_t         m_gc_budget_frame        = 0;
+	// KYTY_TEX_GC_EMPTY_BACKOFF: the frame whose collector pass found nothing it could free.
+	uint64_t         m_gc_empty_frame         = UINT64_MAX;
 	uint64_t         m_gc_freed_bytes_frame   = 0;
 	// v388: the trim (device memory past KYTY_VRAM_TRIM_PERCENT, below the shared 90 % shortfall)
 	// frees only images it can drop without a write-back, and backs off for 2 s after a pass that
