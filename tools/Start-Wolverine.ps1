@@ -48,6 +48,9 @@ if ($Rtx4060Build) {
     # (10 Dec 2026: Shred 16 -> 23.6 FPS when switched on after loading).
     $settings['KYTY_BUFFER_GC_AGE_FRAMES'] = '32'
     $settings['KYTY_BUFFER_GC_AGE_TOGGLE'] = '3'
+    # Filtered textures skip their finest level: ~840 MB less video memory in combat, barely visible
+    # at the 360p internal resolution (10 Dec 2026, Shred 23.9 FPS with the age above).
+    $settings['KYTY_TEX_DROP_MIPS'] = '1'
     $settings['KYTY_GC_DEPTH_ATLAS_AGE'] = '0'
     $settings['KYTY_TILER_DEPTH_PAIRS'] = '0'
     $settings['KYTY_TILER_NATIVE_SUBWORD'] = '0'
