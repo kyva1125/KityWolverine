@@ -16,6 +16,10 @@ La primera ejecución del control PGO completó Shred a **16,70 FPS en 192 s** c
 
 La compilación optimizada con PGO presentó **4713 fotogramas en 307,72 s (15,32 FPS)**, con 4 fotogramas en el peor segundo y 688,10 ms entre los dos fotogramas más separados. Se verificaron el aviso Shred al principio y Leap Attack al final. Shred dio 16,36 FPS y el primer ataque, 12,53. Ninguna ventana móvil de un segundo sostuvo 30 FPS. Durante la pausa de 688,10 ms el HDD registró 3,50 MiB de lecturas en 62 operaciones.
 
+En el arranque de campaña desde New Game del 8 de diciembre, una ventana de 30,00 s a partir del primer plano de Logan contiene 479 presentaciones (15,97 FPS), con 0 en el peor segundo y una pausa máxima de 2244,87 ms. Había capturas activas y no se pulsaron botones durante el intervalo. Otra toma narrativa quedó registrada 31,77 s después de la primera. Faltan imágenes intermedias para distinguir la película de posibles transiciones.
+
+En Shred, 2928 de los 3140 intervalos entre fotogramas del optimizado quedaron cubiertos por muestras con cero bytes leídos de E. La mediana de esos 2928 intervalos fue **49,02 ms**. Todos superaron los **33,33 ms** disponibles a 30 FPS. El tiempo habitual de renderizado y presentación también debe bajar.
+
 ## Cambios de Kyty en Frank, 8 de diciembre de 2026
 
 Cuando crece un array de texturas compatible, Frank copia las capas existentes desde la imagen de Vulkan y sube desde memoria invitada sólo las capas nuevas. La copia conserva los cambios que hizo la GPU en las capas anteriores. El código comprueba el formato y la disposición de los mipmaps antes de usar esta ruta. Cuando añade un nivel de mipmap además de capas, utiliza la subida completa. [Propuesta original #2716](https://github.com/KytyPS5/KytyPS5/pull/2716)
