@@ -44,6 +44,10 @@ if ($Rtx4060Build) {
     $settings['KYTY_BUFFER_POOL_FIXED'] = '1'
     $settings['KYTY_DETILE_SKIP_CLEAR'] = '1'
     $settings['KYTY_SYNC_TOGGLE'] = '0'
+    # Once the game re-creates the buffers the collector deletes, keep them for 32 frames
+    # (10 Dec 2026: Shred 16 -> 23.6 FPS when switched on after loading).
+    $settings['KYTY_BUFFER_GC_AGE_FRAMES'] = '32'
+    $settings['KYTY_BUFFER_GC_AGE_TOGGLE'] = '3'
     $settings['KYTY_GC_DEPTH_ATLAS_AGE'] = '0'
     $settings['KYTY_TILER_DEPTH_PAIRS'] = '0'
     $settings['KYTY_TILER_NATIVE_SUBWORD'] = '0'

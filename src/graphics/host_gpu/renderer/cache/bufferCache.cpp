@@ -3421,10 +3421,55 @@ uint64_t BufferCache::BufferWindowBytes() {
 	return bytes;
 }
 
+static bool BufferChurnTracking() {
+	static const bool enabled = [] {
+		const char* value = std::getenv("KYTY_BUFFER_GC_AGE_TOGGLE");
+		return value != nullptr && value[0] == '3';
+	}();
+	return enabled;
+}
+
+void BufferCache::NoteCollectedBuffer(uint64_t address) {
+	if (!BufferChurnTracking() || m_churn_armed) {
+		return;
+	}
+	const auto clock = LruClock();
+	if (m_gc_deleted_frames.size() >= 8192) {
+		std::erase_if(m_gc_deleted_frames, [clock](const auto& entry) { return clock - entry.second > 64; });
+	}
+	m_gc_deleted_frames[address] = clock;
+}
+
+void BufferCache::NoteCreatedBuffer(uint64_t address) {
+	if (!BufferChurnTracking() || m_churn_armed) {
+		return;
+	}
+	const auto clock = LruClock();
+	if (clock != m_churn_frame) {
+		// Frames with at least 8 recreations in a row; a quiet frame starts the count again.
+		m_churn_busy_frames = m_churn_in_frame >= 8 ? m_churn_busy_frames + 1 : 0;
+		m_churn_frame       = clock;
+		m_churn_in_frame    = 0;
+		if (m_churn_busy_frames >= 30) {
+			m_churn_armed = true;
+			m_gc_deleted_frames.clear();
+			std::fprintf(stderr, "[buffer-gc] churn: the game re-creates collected buffers; minimum age on from frame %" PRIu64 "\n",
+			             clock);
+			return;
+		}
+	}
+	const auto found = m_gc_deleted_frames.find(address);
+	if (found != m_gc_deleted_frames.end() && clock - found->second <= 64) {
+		m_churn_in_frame++;
+		m_gc_deleted_frames.erase(found);
+	}
+}
+
 BufferId BufferCache::CreateBuffer(uint64_t vaddr, uint64_t size) {
 	const CpuCost::Phase cpu_phase_("Buffer::Create");
 	KYTY_PROFILER_FUNCTION();
 	m_gc_stats.created++;
+	NoteCreatedBuffer(Common::AlignDown(vaddr, CACHING_PAGESIZE));
 	if (ReuseProbe::Enabled()) {
 		ReuseProbe::g_stats.buffers_created.fetch_add(1, std::memory_order_relaxed);
 	}
@@ -7059,13 +7104,16 @@ void BufferCache::RunGarbageCollector() {
 	// =2: from the moment the toggle is armed on (the scene observer's trigger), for good.
 	static const int min_age_toggled = [] {
 		const char* value = std::getenv("KYTY_BUFFER_GC_AGE_TOGGLE");
-		return value != nullptr && (value[0] == '1' || value[0] == '2') ? value[0] - '0' : 0;
+		return value != nullptr && value[0] >= '1' && value[0] <= '3' ? value[0] - '0' : 0;
 	}();
+	// =3: once the collector sees the game create again, within 64 frames, the buffers it deleted
+	// (on average 8 a frame for 30 frames): automatic, after loading, without a scene trigger.
 	const bool     min_age_on =
 	    min_age_frames != 0 &&
 	    (min_age_toggled == 0 ||
-	     (min_age_toggled == 1 ? SyncToggle::State().load(std::memory_order_relaxed)
-	                           : SyncToggle::Armed().load(std::memory_order_relaxed)));
+	     (min_age_toggled == 1   ? SyncToggle::State().load(std::memory_order_relaxed)
+	      : min_age_toggled == 2 ? SyncToggle::Armed().load(std::memory_order_relaxed)
+	                             : m_churn_armed));
 	const uint64_t age        = std::min<uint64_t>(
         std::max<uint64_t>(aggressive ? 2 : 4, min_age_on ? min_age_frames : 0), clock);
 	const size_t   limit      = aggressive ? 64 : 32;
@@ -7198,12 +7246,14 @@ void BufferCache::RunGarbageCollector() {
 				return false;
 			}
 			m_memory_tracker.UntrackMemory(buffer.CpuAddress(), buffer.Size());
+			NoteCollectedBuffer(buffer.CpuAddress());
 			DeleteBuffer(id, "collect published buffer");
 		} else if (dirty) {
 			dirty_buffers.push_back(id);
 			return ++retire_count == limit;
 		} else {
 			m_memory_tracker.UntrackMemory(buffer.CpuAddress(), buffer.Size());
+			NoteCollectedBuffer(buffer.CpuAddress());
 			DeleteBuffer(id, "collect clean buffer");
 		}
 		gc_deleted++;
@@ -7261,6 +7311,7 @@ void BufferCache::RunGarbageCollector() {
 			continue;
 		}
 		m_memory_tracker.UntrackMemory(buffer.CpuAddress(), buffer.Size());
+		NoteCollectedBuffer(buffer.CpuAddress());
 		Unregister(id, "collect after readback");
 		m_slot_buffers.erase(id);
 		gc_deleted++;

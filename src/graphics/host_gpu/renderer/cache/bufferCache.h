@@ -26,7 +26,6 @@
 #include <unordered_set>
 #include <span>
 #include <string>
-#include <unordered_map>
 #include <chrono>
 #include <utility>
 #include <vector>
@@ -678,6 +677,15 @@ private:
 	EvictionInterval m_eviction_interval;
 	BufferId m_retained_published_buffer {};
 	uint64_t m_gc_tick            = 0;
+	// KYTY_BUFFER_GC_AGE_TOGGLE=3: buffers the collector deleted (address -> frame), to see the game
+	// create them again; the minimum age switches on for good once that churn is sustained.
+	void NoteCollectedBuffer(uint64_t address);
+	void NoteCreatedBuffer(uint64_t address);
+	std::unordered_map<uint64_t, uint64_t> m_gc_deleted_frames;
+	uint64_t m_churn_frame        = 0;
+	uint64_t m_churn_in_frame     = 0;
+	uint64_t m_churn_busy_frames  = 0;
+	bool     m_churn_armed        = false;
 	// The LRU clock: presented frames, advanced by the collector's own ticks as well so a
 	// stretch without presents still ages its entries.
 	[[nodiscard]] uint64_t LruClock() const noexcept;
