@@ -1123,6 +1123,14 @@ bool TimedReadBufferBacking(uint64_t address, uint32_t* data, size_t bytes) {
 // caller should take its ordinary path.
 bool SrtSpeculativeRead(uint64_t address, std::span<uint32_t> values) {
 	const int mode = SrtSpeculateMode();
+	// KYTY_SRT_SPECULATE_TOGGLE=1: only in the alternating ON windows (KYTY_SYNC_TOGGLE).
+	static const bool toggled = [] {
+		const char* value = std::getenv("KYTY_SRT_SPECULATE_TOGGLE");
+		return value != nullptr && value[0] == '1';
+	}();
+	if (toggled && !SyncToggle::State().load(std::memory_order_relaxed)) {
+		return false;
+	}
 	if (mode == 0 || t_srt_shader_hash == 0 || !Libs::Graphics::GuestGpu::IsGpuThread() ||
 	    !Libs::LibKernel::Memory::IsGpuBufferPending(address, values.size_bytes())) {
 		return false;
@@ -1223,11 +1231,12 @@ bool ReadShaderGuestMemoryRawImpl(void* userdata, uint64_t address, std::span<ui
 	if (SrtConditionReadRefused(address, values)) {
 		return false;
 	}
-	if (SrtDeferRead(address, values)) {
-		return false;
-	}
+	// A served stale value needs no download, so speculation goes before the defer.
 	if (SrtSpeculativeRead(address, values)) {
 		return true;
+	}
+	if (SrtDeferRead(address, values)) {
+		return false;
 	}
 	// Bytes the GPU has not written are current in the backing store. Reading them there skips
 	// the tracked-page fault, which drains the GPU to refresh whatever else on the page the GPU
@@ -1285,11 +1294,12 @@ bool ReadShaderGuestMemoryImpl(void* userdata, uint64_t address, std::span<uint3
 	if (SrtConditionReadRefused(address, values)) {
 		return false;
 	}
-	if (SrtDeferRead(address, values)) {
-		return false;
-	}
+	// A served stale value needs no download, so speculation goes before the defer.
 	if (SrtSpeculativeRead(address, values)) {
 		return true;
+	}
+	if (SrtDeferRead(address, values)) {
+		return false;
 	}
 	LogGpuOwnedSrtRead("exact", address, values.size());
 	if (TimedReadBufferBacking(address, values.data(), values.size_bytes())) {
