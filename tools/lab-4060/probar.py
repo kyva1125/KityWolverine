@@ -6,8 +6,6 @@ frank = base.parent
 previous = frank/'trim-vram-20261205-70'
 if not (previous/'privado.py').is_file():
     raise SystemExit('Instala el controlador en el laboratorio privado existente antes de iniciar la prueba.')
-if '--caches-nvme' in sys.argv and not os.environ.get('KYTY_LAB_CACHE_ROOT'):
-    raise SystemExit('Define KYTY_LAB_CACHE_ROOT con la carpeta local de cachés de este laboratorio.')
 experiment = (frank/f'estabilidad-5-{sys.argv[1]}').resolve()
 assert experiment.parent == frank and not experiment.exists()
 rt = experiment/'runtime'
@@ -71,7 +69,11 @@ for path in baseline.glob('*'):
             os.link(path, rt/path.name)
 cache_root = rt
 if '--caches-nvme' in sys.argv:
-    cache_root = Path(os.environ['KYTY_LAB_CACHE_ROOT'])/experiment.name
+    # Todas las pruebas viven en el disco del proyecto (E:), también sus cachés (Nick, 11-12-2026).
+    lab_caches = Path(os.environ.get('KYTY_LAB_CACHE_ROOT') or frank/'caches-laboratorio')
+    if lab_caches.resolve().drive.upper() != frank.resolve().drive.upper():
+        raise SystemExit(f'Las cachés del laboratorio deben estar en el disco del proyecto, no en {lab_caches}.')
+    cache_root = lab_caches/experiment.name
     cache_root.mkdir(parents=True, exist_ok=False)
 for name in ['_PipelineCache','_ShaderCache','_ShaderList','_Textures']:
     shutil.copytree(cache_source/name,cache_root/name)
