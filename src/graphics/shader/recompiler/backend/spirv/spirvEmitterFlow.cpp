@@ -1306,6 +1306,23 @@ static bool WaveUniformListed(uint64_t hash) {
 	return list.find(name) != std::string::npos;
 }
 
+// KYTY_WAVE_PERLANE_HASHES=<hash,...>: under the default (KYTY_WAVE_UNIFORM_BRANCHES=1) those
+// programs take the per-lane planning of mode 2 alone, which keeps wave-uniform branches wherever
+// a lane EXEC disables matters. For compute dec083415ec94cc6 (181 -> 31 registers offline), 42 %
+// of the GPU time of a combat frame on the RTX 4060 (24.8 of 58.6 ms, 2026-12-10).
+static bool WavePerLaneListed(uint64_t hash) {
+	static const std::string list = [] {
+		const char* text = std::getenv("KYTY_WAVE_PERLANE_HASHES");
+		return text == nullptr ? std::string() : std::string(text);
+	}();
+	return !list.empty() && list.find(fmt::format("{:016x}", hash)) != std::string::npos;
+}
+
+static uint32_t ProgramBranchMode(uint64_t hash) {
+	const auto mode = WaveUniformBranchMode();
+	return mode == 1u && WavePerLaneListed(hash) ? 2u : mode;
+}
+
 // A cross-lane read or a control barrier in the block, or nullptr. Control barriers need
 // subgroup-uniform control flow: the workgroup barrier, the store-completion barrier
 // (EmitStoreCompletion) and, while wave LDS ordering is on (WaveLdsScope), the barrier between LDS
@@ -1342,7 +1359,7 @@ static const char* LaneSensitiveOp(const EmitterState& state, const IR::Block& b
 // the lanes that took the other way.
 static void PlanWaveUniformBranches(EmitterState& state) {
 	const auto& program = state.program;
-	const auto  mode    = WaveUniformBranchMode();
+	const auto  mode    = ProgramBranchMode(program.shader_hash);
 	static const bool log = std::getenv("KYTY_WAVE_UNIFORM_LOG") != nullptr;
 	state.wave_uniform_ready = true;
 	if (mode != 2u) {
@@ -1516,7 +1533,7 @@ static void PlanWaveUniformBranches(EmitterState& state) {
 // v446o: whether this program may take per-lane branches (then its module asks for maximal
 // reconvergence: structured merges bring the lanes back together before cross-lane work).
 bool MayUsePerLaneBranches(EmitterState& state) {
-	if (WaveUniformBranchMode() == 1u) {
+	if (ProgramBranchMode(state.program.shader_hash) == 1u) {
 		return false;
 	}
 	if (!state.wave_uniform_ready) {
