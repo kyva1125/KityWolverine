@@ -54,6 +54,7 @@ if ($Rtx4060Build) {
     # The combat compute shader dec083415ec94cc6 with per-lane branches: 181 -> 31 registers,
     # 24.8 -> 0.9 ms of GPU a frame; combat 14 -> 20.4 FPS (11 Dec 2026).
     $settings['KYTY_WAVE_PERLANE_HASHES'] = 'dec083415ec94cc6'
+    $settings['KYTY_FAULT_SCAN_PER_FRAME'] = '1'
     $settings['KYTY_GC_DEPTH_ATLAS_AGE'] = '0'
     $settings['KYTY_TILER_DEPTH_PAIRS'] = '0'
     $settings['KYTY_TILER_NATIVE_SUBWORD'] = '0'

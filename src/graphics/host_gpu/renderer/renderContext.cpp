@@ -11,6 +11,7 @@
 #include "graphics/host_gpu/graphicContext.h"
 #include "graphics/host_gpu/renderer/pipeline/descriptors.h"
 #include "graphics/presentation/videoOut.h"
+#include "graphics/host_gpu/renderer/syncToggle.h"
 #include "kernel/guestWait.h"
 #include "kernel/memory.h"
 #include "libs/errno.h"
@@ -766,8 +767,22 @@ void RenderContext::RunGarbageCollector() {
 	const CpuCost::Phase cpu_phase_("GarbageCollector");
 	DumpGuestMemory(GetGraphics(), m_buffer_cache);
 	LogWatchedRereads(m_buffer_cache, GetGraphics().presented_frames.load(std::memory_order_relaxed));
-	if (m_fault_process_pending) {
+	// KYTY_FAULT_SCAN_PER_FRAME=1: the fault buffer is scanned at most once per presented frame
+	// instead of at every collection that finds it pending (about 17 a combat frame, each a full
+	// GPU barrier and a scan of the whole page map: 4.1 ms of GPU a frame, 2026-12-11).
+	// Dispatches the rollback protection guards collect their own faults (renderCompute.cpp).
+	// KYTY_FAULT_SCAN_PER_FRAME_TOGGLE=1: only in the alternating ON windows (KYTY_SYNC_TOGGLE).
+	static const int scan_per_frame = [] {
+		const char* value = std::getenv("KYTY_FAULT_SCAN_PER_FRAME");
+		const char* toggle = std::getenv("KYTY_FAULT_SCAN_PER_FRAME_TOGGLE");
+		return value == nullptr || value[0] != '1' ? 0 : (toggle != nullptr && toggle[0] == '1' ? 2 : 1);
+	}();
+	const auto frame_now = GetGraphics().presented_frames.load(std::memory_order_relaxed);
+	const bool scan_limited =
+	    scan_per_frame == 1 || (scan_per_frame == 2 && SyncToggle::State().load(std::memory_order_relaxed));
+	if (m_fault_process_pending && (!scan_limited || frame_now != m_fault_scan_frame)) {
 		m_fault_process_pending = false;
+		m_fault_scan_frame      = frame_now;
 		const CpuCost::Phase phase_("GC::FaultBuffer");
 		m_buffer_cache.ProcessFaultBuffer();
 	}
