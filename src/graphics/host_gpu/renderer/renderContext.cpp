@@ -772,17 +772,29 @@ void RenderContext::RunGarbageCollector() {
 	// GPU barrier and a scan of the whole page map: 4.1 ms of GPU a frame, 2026-12-11).
 	// Dispatches the rollback protection guards collect their own faults (renderCompute.cpp).
 	// KYTY_FAULT_SCAN_PER_FRAME_TOGGLE=1: only in the alternating ON windows (KYTY_SYNC_TOGGLE).
+	// KYTY_FAULT_SCAN_MAX_PER_FRAME=N (N > 1): at most N scans per presented frame, a middle ground
+	// (one a frame cost the attack 20.4 -> 12.1 FPS, 2026-12-14).
 	static const int scan_per_frame = [] {
 		const char* value = std::getenv("KYTY_FAULT_SCAN_PER_FRAME");
 		const char* toggle = std::getenv("KYTY_FAULT_SCAN_PER_FRAME_TOGGLE");
 		return value == nullptr || value[0] != '1' ? 0 : (toggle != nullptr && toggle[0] == '1' ? 2 : 1);
 	}();
+	static const uint32_t scan_max = [] {
+		const char* value = std::getenv("KYTY_FAULT_SCAN_MAX_PER_FRAME");
+		return value == nullptr ? 0u : static_cast<uint32_t>(std::strtoul(value, nullptr, 10));
+	}();
 	const auto frame_now = GetGraphics().presented_frames.load(std::memory_order_relaxed);
-	const bool scan_limited =
-	    scan_per_frame == 1 || (scan_per_frame == 2 && SyncToggle::State().load(std::memory_order_relaxed));
-	if (m_fault_process_pending && (!scan_limited || frame_now != m_fault_scan_frame)) {
+	if (frame_now != m_fault_scan_frame) {
+		m_fault_scan_frame = frame_now;
+		m_fault_scans_this_frame = 0;
+	}
+	uint32_t limit = scan_max;
+	if (scan_per_frame == 1 || (scan_per_frame == 2 && SyncToggle::State().load(std::memory_order_relaxed))) {
+		limit = 1;
+	}
+	if (m_fault_process_pending && (limit == 0 || m_fault_scans_this_frame < limit)) {
 		m_fault_process_pending = false;
-		m_fault_scan_frame      = frame_now;
+		++m_fault_scans_this_frame;
 		const CpuCost::Phase phase_("GC::FaultBuffer");
 		m_buffer_cache.ProcessFaultBuffer();
 	}

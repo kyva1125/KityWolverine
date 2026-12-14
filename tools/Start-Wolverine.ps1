@@ -50,7 +50,8 @@ if ($Rtx4060Build) {
     $settings['KYTY_BUFFER_GC_AGE_TOGGLE'] = '3'
     # Filtered textures skip their finest level: ~840 MB less video memory in combat, barely visible
     # at the 360p internal resolution (10 Dec 2026, Shred 23.9 FPS with the age above).
-    $settings['KYTY_TEX_DROP_MIPS'] = '1'
+    $settings['KYTY_TEX_DROP_MIPS'] = '2'
+    $settings['KYTY_TEX_DROP_MIPS_MIN'] = '256'
     # The combat compute shader dec083415ec94cc6 with per-lane branches: 181 -> 31 registers,
     # 24.8 -> 0.9 ms of GPU a frame; combat 14 -> 20.4 FPS (11 Dec 2026).
     $settings['KYTY_WAVE_PERLANE_HASHES'] = 'dec083415ec94cc6,bed9da36e6721502'
